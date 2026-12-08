@@ -19,12 +19,15 @@ struct Inner {
     day: u64,
     used_secs: u64,
     running_since: Option<u64>,
+    settled_at: u64,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
     day: u64,
     used_secs: u64,
+    running_since: Option<u64>,
+    settled_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +57,7 @@ impl DailyBudget {
                 day: 0,
                 used_secs: 0,
                 running_since: None,
+                settled_at: 0,
             }),
         }
     }
@@ -61,21 +65,44 @@ impl DailyBudget {
     pub fn new(limit_hours: f64, state_file: Option<PathBuf>, now: u64) -> Self {
         let limit_secs = (limit_hours.is_finite() && limit_hours > 0.0)
             .then(|| (limit_hours * 3600.0).round() as u64);
-        let today = now / DAY_SECS;
-        let used_secs = state_file
+        let saved = state_file
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str::<Saved>(&text).ok())
-            .filter(|saved| saved.day == today)
-            .map_or(0, |saved| saved.used_secs);
+            .and_then(|text| serde_json::from_str::<Saved>(&text).ok());
+        let inner = match saved {
+            Some(saved) => Inner {
+                day: saved.day,
+                used_secs: saved.used_secs,
+                running_since: saved.running_since,
+                settled_at: saved.settled_at,
+            },
+            None => Inner {
+                day: now / DAY_SECS,
+                used_secs: 0,
+                running_since: None,
+                settled_at: now,
+            },
+        };
         Self {
             limit_secs,
             state_file,
-            inner: Mutex::new(Inner {
-                day: today,
-                used_secs,
-                running_since: None,
-            }),
+            inner: Mutex::new(inner),
+        }
+    }
+
+    /// A run recorded by the previous process is still billing if the VM is still on, so it keeps
+    /// counting from its recorded start. If the VM is off, the run is closed at the last time the
+    /// previous process confirmed it was on.
+    pub fn reconcile_startup(&self, vm_may_be_running: bool) {
+        let mut inner = self.lock();
+        if vm_may_be_running {
+            return;
+        }
+        if let Some(since) = inner.running_since {
+            let closed_at = inner.settled_at.max(since);
+            Self::settle(&mut inner, closed_at);
+            inner.running_since = None;
+            self.persist(&inner);
         }
     }
 
@@ -105,12 +132,16 @@ impl DailyBudget {
             inner.used_secs += now.saturating_sub(since);
             inner.running_since = Some(now.max(since));
         }
+        inner.settled_at = inner.settled_at.max(now);
     }
 
     pub fn begin_run(&self, now: u64) {
         let mut inner = self.lock();
         Self::settle(&mut inner, now);
-        inner.running_since.get_or_insert(now);
+        if inner.running_since.is_none() {
+            inner.running_since = Some(now);
+            self.persist(&inner);
+        }
     }
 
     pub fn end_run(&self, now: u64) {
@@ -163,6 +194,8 @@ impl DailyBudget {
         let saved = Saved {
             day: inner.day,
             used_secs: inner.used_secs,
+            running_since: inner.running_since,
+            settled_at: inner.settled_at,
         };
         let tmp = path.with_extension("tmp");
         let written = serde_json::to_vec(&saved)
@@ -262,6 +295,57 @@ mod tests {
         std::fs::write(&file, "not json").unwrap();
         let budget = DailyBudget::new(2.0, Some(file), DAY0);
         assert_eq!(budget.snapshot(DAY0).used_secs, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn temp_state(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("sl-budget-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("usage.json");
+        (dir, file)
+    }
+
+    #[test]
+    fn vm_left_on_during_proxy_downtime_keeps_billing_across_midnight() {
+        let (dir, file) = temp_state("midnight");
+        let power_on = DAY0 + DAY_SECS - 3_600;
+        let first = DailyBudget::new(2.0, Some(file.clone()), power_on);
+        first.begin_run(power_on);
+        first.checkpoint(power_on + 600);
+        drop(first);
+
+        let restart = DAY0 + DAY_SECS + 900;
+        let second = DailyBudget::new(2.0, Some(file), restart);
+        second.reconcile_startup(true);
+        assert_eq!(second.snapshot(restart).used_secs, 900);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vm_left_on_during_proxy_downtime_counts_the_whole_gap_on_the_same_day() {
+        let (dir, file) = temp_state("sameday");
+        let first = DailyBudget::new(2.0, Some(file.clone()), DAY0);
+        first.begin_run(DAY0);
+        first.checkpoint(DAY0 + 60);
+        drop(first);
+
+        let second = DailyBudget::new(2.0, Some(file), DAY0 + 6_000);
+        second.reconcile_startup(true);
+        assert_eq!(second.snapshot(DAY0 + 6_000).used_secs, 6_000);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vm_found_stopped_at_startup_closes_the_run_at_its_last_checkpoint() {
+        let (dir, file) = temp_state("stopped");
+        let first = DailyBudget::new(2.0, Some(file.clone()), DAY0);
+        first.begin_run(DAY0);
+        first.checkpoint(DAY0 + 1_000);
+        drop(first);
+
+        let second = DailyBudget::new(2.0, Some(file), DAY0 + 9_000);
+        second.reconcile_startup(false);
+        assert_eq!(second.snapshot(DAY0 + 9_000).used_secs, 1_000);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

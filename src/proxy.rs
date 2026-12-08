@@ -514,6 +514,15 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         ..ColdStartUx::default()
     };
 
+    let budget = DailyBudget::new(
+        cfg.daily_limit_hours,
+        cfg.daily_state_file,
+        AppState::now_epoch(),
+    );
+    budget.reconcile_startup(!matches!(
+        initial_vm_state,
+        VmState::Stopped | VmState::StoppedAllocated
+    ));
     let state = Arc::new(AppState {
         provider: cfg.provider,
         target_url: RwLock::new(cfg.target_url),
@@ -536,11 +545,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         lifecycle: Mutex::new(initial_lifecycle),
         ready_notify: Notify::new(),
         ux,
-        budget: DailyBudget::new(
-            cfg.daily_limit_hours,
-            cfg.daily_state_file,
-            AppState::now_epoch(),
-        ),
+        budget,
     });
 
     spawn_idle_watcher(Arc::clone(&state), Duration::from_secs(15));
