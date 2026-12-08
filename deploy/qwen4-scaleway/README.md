@@ -21,7 +21,7 @@ for n in com.jakub.serverlessify-qwen4 com.jakub.serverlessify-qwen4-guard; do
 done
 ```
 
-The proxy listens on `127.0.0.1:8130`. `run-qwen4-proxy.sh` reads the vLLM key from `qwen4.env` and the Scaleway key from `scw config get secret-key` at start and stores neither. It sets a 900 s idle timeout, a 900 s cold-start limit, a 10 s status interval and `--wake-on-completions-only`.
+The proxy listens on `127.0.0.1:8130`. `run-qwen4-proxy.sh` reads the vLLM key from `qwen4.env` and the Scaleway key from `scw config get secret-key` at start and stores neither. It sets a 900 s idle timeout, a 900 s cold-start limit, a 10 s status interval, `--wake-on-completions-only`, and the default 2 h daily limit (`SERVERLESSIFY_DAILY_LIMIT_HOURS` overrides, usage kept in `~/.config/serverlessify/qwen4-daily.json`).
 
 Point a client at `http://127.0.0.1:8130/v1` with no credentials; the proxy adds the bearer. For omp, add this to `~/.omp/agent/models.yml`:
 

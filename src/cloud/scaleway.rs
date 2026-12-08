@@ -94,7 +94,6 @@ impl ScalewayProvider {
     }
 }
 
-
 fn map_server_state(state: &str) -> VmState {
     match state {
         "running" => VmState::Running,

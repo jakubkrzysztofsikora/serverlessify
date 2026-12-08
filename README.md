@@ -52,6 +52,8 @@ The example uses plain HTTP. Keep both network hops private or protect them with
 
 - `--wake-on-completions-only` lets only `POST …/chat/completions` and `…/completions` start a stopped VM or reset the idle timer. Other requests get `503` while the VM is off; while it runs they are forwarded but never extend its life, so a periodic probe cannot keep a paid VM on.
 
+- `--daily-limit-hours` (default `2`, `0` disables) caps how long the VM may be on per UTC day. Billed time counts from an accepted power-on until the VM is confirmed stopped. At the limit the proxy stops a running VM, even with requests in flight, and answers `503 Daily VM limit of 2h00m reached…` until `00:00 UTC`. `--daily-state-file` keeps the day's usage across proxy restarts; without it a restart resets the count. `GET /_serverlessify/status` reports `daily_limit_secs`, `daily_used_secs` and `daily_remaining_secs`.
+
 - `--proxy-token` protects proxied routes and `GET /_serverlessify/status`; `POST /_serverlessify/register` uses `--admin-token`.
 - Without a proxy token, the proxy binds only to loopback addresses. Requests also need a loopback or `localhost` `Host`, no `Origin`, and absent or `none` `Sec-Fetch-Site`.
 - `--upstream-bearer` replaces the client `Authorization` header.

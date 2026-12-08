@@ -1,9 +1,11 @@
+mod budget;
 mod cloud;
 mod proxy;
 mod wrapper;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
@@ -102,6 +104,14 @@ enum Commands {
         #[arg(long, env = "SERVERLESSIFY_WAKE_ON_COMPLETIONS_ONLY")]
         wake_on_completions_only: bool,
 
+        /// Maximum hours per UTC day the VM may be on (billed time); 0 disables the limit
+        #[arg(long, default_value_t = 2.0, env = "SERVERLESSIFY_DAILY_LIMIT_HOURS")]
+        daily_limit_hours: f64,
+
+        /// File that keeps the day's used time across proxy restarts
+        #[arg(long, env = "SERVERLESSIFY_DAILY_STATE_FILE")]
+        daily_state_file: Option<PathBuf>,
+
         // --- Azure Settings ---
         #[arg(long, env = "AZURE_TENANT_ID")]
         azure_tenant_id: Option<String>,
@@ -165,6 +175,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             upstream_bearer,
             status_interval_secs,
             wake_on_completions_only,
+            daily_limit_hours,
+            daily_state_file,
             azure_tenant_id,
             azure_client_id,
             azure_client_secret,
@@ -211,6 +223,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 upstream_bearer,
                 status_interval_secs,
                 wake_on_completions_only,
+                daily_limit_hours,
+                daily_state_file,
                 provider: cloud_provider,
             })
             .await?;

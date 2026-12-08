@@ -1,7 +1,8 @@
 use super::{
-    handle_proxy, handle_register, run_proxy, spawn_idle_watcher, AppState, ColdStartUx,
-    LifecycleState, ProxyConfig, RegisterPayload,
+    handle_proxy, handle_register, handle_status, run_proxy, spawn_idle_watcher, AppState,
+    ColdStartUx, LifecycleState, ProxyConfig, RegisterPayload,
 };
+use crate::budget::DailyBudget;
 use crate::cloud::{CloudError, CloudProvider, VmState};
 use async_trait::async_trait;
 use axum::{
@@ -159,6 +160,7 @@ fn test_state_with_proxy_token(
         lifecycle: Mutex::new(lifecycle),
         ready_notify: Notify::new(),
         ux: ColdStartUx::default(),
+        budget: DailyBudget::disabled(),
     })
 }
 
@@ -1254,10 +1256,90 @@ async fn invalid_target_url_is_rejected_before_provider_lookup() {
         upstream_bearer: None,
         status_interval_secs: 10,
         wake_on_completions_only: false,
+        daily_limit_hours: 2.0,
+        daily_state_file: None,
         provider: provider.clone(),
     })
     .await;
 
     assert!(result.is_err());
     assert_eq!(provider.status_calls.load(Ordering::SeqCst), 0);
+}
+
+fn state_with_budget(
+    provider: Arc<TestProvider>,
+    lifecycle: LifecycleState,
+    used_secs: u64,
+) -> Arc<AppState> {
+    let mut state = test_state(
+        provider,
+        "http://127.0.0.1:9",
+        lifecycle,
+        Duration::from_secs(3600),
+        Duration::from_secs(2),
+        None,
+    );
+    Arc::get_mut(&mut state).unwrap().budget =
+        DailyBudget::with_used(2.0, used_secs, AppState::now_epoch());
+    state
+}
+
+#[tokio::test]
+async fn exhausted_daily_budget_refuses_cold_start_without_touching_the_provider() {
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let state = state_with_budget(Arc::clone(&provider), LifecycleState::Stopped, 7_200);
+
+    let response = handle_proxy(State(Arc::clone(&state)), get_request("/")).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Daily VM limit of 2h00m"));
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn exhausted_daily_budget_stops_a_running_vm_even_with_requests_in_flight() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, true));
+    let state = state_with_budget(Arc::clone(&provider), LifecycleState::Running, 7_200);
+    state.touch_activity();
+    let _guard = super::InFlightGuard::new(Arc::clone(&state), true);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+
+    tokio::time::timeout(Duration::from_secs(2), provider.stop_started.notified())
+        .await
+        .expect("watcher must stop the VM once the daily limit is reached");
+
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn running_vm_with_budget_left_is_not_stopped_by_the_limit() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, true));
+    let state = state_with_budget(Arc::clone(&provider), LifecycleState::Running, 7_000);
+    state.touch_activity();
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn status_reports_daily_usage() {
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let state = state_with_budget(provider, LifecycleState::Stopped, 1_800);
+
+    let mut headers = HeaderMap::new();
+    headers.insert("host", "127.0.0.1".parse().unwrap());
+    let response = handle_status(State(state), headers).await;
+
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["daily_limit_secs"], 7_200);
+    assert_eq!(json["daily_used_secs"], 1_800);
+    assert_eq!(json["daily_remaining_secs"], 5_400);
 }

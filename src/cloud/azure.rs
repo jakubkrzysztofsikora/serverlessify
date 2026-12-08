@@ -154,7 +154,6 @@ impl AzureProvider {
     }
 }
 
-
 fn map_power_state(power_code: Option<&str>) -> VmState {
     match power_code {
         Some("PowerState/running") => VmState::Running,

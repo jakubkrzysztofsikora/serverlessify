@@ -1,6 +1,7 @@
 use super::{
     handle_proxy, handle_status, spawn_idle_watcher, AppState, ColdStartUx, LifecycleState, Probe,
 };
+use crate::budget::DailyBudget;
 use crate::cloud::{CloudError, CloudProvider, VmState};
 use async_trait::async_trait;
 use axum::{
@@ -311,6 +312,7 @@ fn base_state(vm: Arc<FakeVm>, target_url: &str, lifecycle: LifecycleState) -> A
             poll_interval: Duration::from_millis(20),
             ..ColdStartUx::default()
         },
+        budget: DailyBudget::disabled(),
     }
 }
 

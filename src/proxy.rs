@@ -10,6 +10,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex as StdMutex, MutexGuard,
@@ -19,6 +20,7 @@ use std::{
 use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 use tracing::{error, info, warn};
 
+use crate::budget::{DailyBudget, LIMIT_REFUSAL_PREFIX};
 use crate::cloud::{CloudError, CloudProvider, VmState};
 
 mod progress;
@@ -36,6 +38,8 @@ pub struct ProxyConfig {
     pub upstream_bearer: Option<String>,
     pub status_interval_secs: u64,
     pub wake_on_completions_only: bool,
+    pub daily_limit_hours: f64,
+    pub daily_state_file: Option<PathBuf>,
     pub provider: Arc<dyn CloudProvider>,
 }
 
@@ -63,6 +67,7 @@ struct AppState {
     lifecycle: Mutex<LifecycleState>,
     ready_notify: Notify,
     ux: ColdStartUx,
+    budget: DailyBudget,
 }
 
 struct ColdStartUx {
@@ -267,13 +272,21 @@ impl AppState {
             let startup_action = {
                 let mut lifecycle = self.lifecycle.lock().await;
                 match &*lifecycle {
-                    LifecycleState::Running => return Ok(()),
+                    LifecycleState::Running => {
+                        return match self.budget.refusal(Self::now_epoch()) {
+                            Some(message) => Err(message),
+                            None => Ok(()),
+                        };
+                    }
                     LifecycleState::Starting(result) => StartupAction::WaitForStart(result.clone()),
                     LifecycleState::Stopping => StartupAction::WaitForStop,
                     LifecycleState::Uncertain => {
                         return Err("VM state is uncertain; refusing request".to_owned());
                     }
                     LifecycleState::Stopped => {
+                        if let Some(message) = self.budget.refusal(Self::now_epoch()) {
+                            return Err(message);
+                        }
                         let (sender, receiver) = watch::channel(None);
                         *lifecycle = LifecycleState::Starting(receiver.clone());
                         StartupAction::Start(sender, receiver)
@@ -373,6 +386,7 @@ impl AppState {
             VmState::Stopping => return Err("VM is stopping; refusing to start".to_owned()),
             VmState::Unknown => return Err("VM state is unknown; refusing to start".to_owned()),
         }
+        self.budget.begin_run(Self::now_epoch());
 
         while started.elapsed() < self.cold_start_timeout {
             match self.probe_upstream().await {
@@ -473,6 +487,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         ?initial_vm_state,
         target = %cfg.target_url,
         idle_timeout_secs = cfg.idle_timeout_secs,
+        daily_limit_hours = cfg.daily_limit_hours,
         "Starting serverlessify wake-proxy"
     );
 
@@ -521,6 +536,11 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         lifecycle: Mutex::new(initial_lifecycle),
         ready_notify: Notify::new(),
         ux,
+        budget: DailyBudget::new(
+            cfg.daily_limit_hours,
+            cfg.daily_state_file,
+            AppState::now_epoch(),
+        ),
     });
 
     spawn_idle_watcher(Arc::clone(&state), Duration::from_secs(15));
@@ -541,7 +561,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
 fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
     enum IdleAction {
         None,
-        Stop,
+        Stop { over_budget: bool },
         Reconcile,
     }
 
@@ -552,19 +572,30 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
             ticker.tick().await;
 
             let action = {
+                let now = AppState::now_epoch();
                 let mut lifecycle = state.lifecycle.lock().await;
                 match &*lifecycle {
                     LifecycleState::Uncertain => IdleAction::Reconcile,
-                    LifecycleState::Running
-                        if state.idle_stop_blockers.load(Ordering::SeqCst) == 0
-                            && state.idle_secs() >= state.idle_timeout.as_secs() =>
-                    {
-                        *lifecycle = LifecycleState::Stopping;
-                        IdleAction::Stop
+                    LifecycleState::Running => {
+                        state.budget.begin_run(now);
+                        let over_budget = state.budget.exhausted(now);
+                        let idle = state.idle_stop_blockers.load(Ordering::SeqCst) == 0
+                            && state.idle_secs() >= state.idle_timeout.as_secs();
+                        if over_budget || idle {
+                            *lifecycle = LifecycleState::Stopping;
+                            IdleAction::Stop { over_budget }
+                        } else {
+                            IdleAction::None
+                        }
+                    }
+                    LifecycleState::Stopped => {
+                        state.budget.end_run(now);
+                        IdleAction::None
                     }
                     _ => IdleAction::None,
                 }
             };
+            state.budget.checkpoint(AppState::now_epoch());
 
             match action {
                 IdleAction::None => continue,
@@ -590,12 +621,17 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                         state.ready_notify.notify_waiters();
                     }
                 }
-                IdleAction::Stop => {
+                IdleAction::Stop { over_budget } => {
+                    let reason = if over_budget {
+                        "Daily limit reached; shutting down VM"
+                    } else {
+                        "Idle timeout reached; shutting down VM"
+                    };
                     info!(
                         idle_secs = state.idle_secs(),
                         in_flight = state.in_flight.load(Ordering::SeqCst),
                         idle_stop_blockers = state.idle_stop_blockers.load(Ordering::SeqCst),
-                        "Idle timeout reached; shutting down VM"
+                        "{reason}"
                     );
                     let stop_started = Instant::now();
                     let stop_result =
@@ -627,6 +663,9 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                             Some("Timed out while requesting VM shutdown".to_owned()),
                         ),
                     };
+                    if matches!(next_lifecycle, LifecycleState::Stopped) {
+                        state.budget.end_run(AppState::now_epoch());
+                    }
                     {
                         let mut lifecycle = state.lifecycle.lock().await;
                         *lifecycle = next_lifecycle;
@@ -798,12 +837,16 @@ async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     let progress = state.progress_snapshot();
     let starting = lifecycle == LifecycleLabel::Starting;
     let cold_start = progress.began.filter(|_| starting);
+    let budget = state.budget.snapshot(AppState::now_epoch());
     Json(serde_json::json!({
         "lifecycle": lifecycle.as_str(),
         "phase": starting.then(|| progress.phase.as_str()),
         "cold_start_elapsed_secs": cold_start.map(|began| began.elapsed().as_secs()),
         "in_flight": state.in_flight.load(Ordering::SeqCst),
         "idle_secs": state.idle_secs(),
+        "daily_limit_secs": budget.limit_secs,
+        "daily_used_secs": budget.used_secs,
+        "daily_remaining_secs": budget.remaining_secs(),
     }))
     .into_response()
 }
@@ -916,11 +959,12 @@ impl AppState {
 
 fn unavailable(err: &str) -> Response {
     error!(error = %err, "Request unavailable");
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Service temporarily unavailable",
-    )
-        .into_response()
+    let body = if err.starts_with(LIMIT_REFUSAL_PREFIX) {
+        err.to_owned()
+    } else {
+        "Service temporarily unavailable".to_owned()
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, body).into_response()
 }
 
 async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Response {
