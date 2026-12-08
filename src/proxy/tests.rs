@@ -39,6 +39,7 @@ struct TestProvider {
     stop_started: Notify,
     stop_state_after_accept: Mutex<VmState>,
     gate_start: bool,
+    out_of_stock: bool,
 }
 
 impl TestProvider {
@@ -61,6 +62,7 @@ impl TestProvider {
                 VmState::Stopped
             }),
             gate_start,
+            out_of_stock: false,
         }
     }
 }
@@ -88,6 +90,12 @@ impl CloudProvider for TestProvider {
 
     async fn start_vm(&self) -> Result<(), CloudError> {
         self.start_calls.fetch_add(1, Ordering::SeqCst);
+        if self.out_of_stock {
+            return Err(CloudError::Api {
+                status: 412,
+                body: r#"{"type": "out_of_stock", "resource": "GPU-1"}"#.to_owned(),
+            });
+        }
         *self.state.lock().await = VmState::Starting;
         if self.gate_start {
             self.start_started.notify_one();
@@ -1342,4 +1350,34 @@ async fn status_reports_daily_usage() {
     assert_eq!(json["daily_limit_secs"], 7_200);
     assert_eq!(json["daily_used_secs"], 1_800);
     assert_eq!(json["daily_remaining_secs"], 5_400);
+}
+
+#[tokio::test]
+async fn out_of_stock_start_leaves_vm_stopped_and_says_so() {
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.out_of_stock = true;
+    let provider = Arc::new(provider);
+    let state = test_state(
+        Arc::clone(&provider),
+        "http://127.0.0.1:9",
+        LifecycleState::Stopped,
+        Duration::from_secs(3600),
+        Duration::from_secs(2),
+        None,
+    );
+
+    for _ in 0..2 {
+        let response = handle_proxy(State(Arc::clone(&state)), get_request("/")).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("VM out of stock"), "{text}");
+        assert!(matches!(
+            &*state.lifecycle.lock().await,
+            LifecycleState::Stopped
+        ));
+    }
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 2);
 }

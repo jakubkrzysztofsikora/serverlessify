@@ -313,14 +313,12 @@ impl AppState {
                             Err(_) => Err("Cold start timed out".to_owned()),
                         };
                         state.finish_cold_start(boot_result.is_ok());
-                        {
-                            let mut lifecycle = state.lifecycle.lock().await;
-                            *lifecycle = if boot_result.is_ok() {
-                                LifecycleState::Running
-                            } else {
-                                LifecycleState::Uncertain
-                            };
-                        }
+                        let next = if boot_result.is_ok() {
+                            LifecycleState::Running
+                        } else {
+                            state.lifecycle_after_failed_start().await
+                        };
+                        *state.lifecycle.lock().await = next;
                         sender.send_replace(Some(boot_result));
                         state.ready_notify.notify_waiters();
                     });
@@ -378,10 +376,13 @@ impl AppState {
             VmState::Starting => self.advance_phase(ColdStartPhase::PoweringOn),
             VmState::Stopped | VmState::StoppedAllocated => {
                 self.advance_phase(ColdStartPhase::PoweringOn);
-                self.provider
-                    .start_vm()
-                    .await
-                    .map_err(|e| format!("Failed to start VM: {e}"))?;
+                self.provider.start_vm().await.map_err(|e| {
+                    if e.to_string().contains("out_of_stock") {
+                        OUT_OF_STOCK_MESSAGE.to_owned()
+                    } else {
+                        format!("Failed to start VM: {e}")
+                    }
+                })?;
             }
             VmState::Stopping => return Err("VM is stopping; refusing to start".to_owned()),
             VmState::Unknown => return Err("VM state is unknown; refusing to start".to_owned()),
@@ -960,11 +961,22 @@ impl AppState {
                 .unwrap_or(false),
         })
     }
+
+    async fn lifecycle_after_failed_start(&self) -> LifecycleState {
+        match tokio::time::timeout(self.cold_start_timeout, self.provider.get_status()).await {
+            Ok(Ok(VmState::Stopped | VmState::StoppedAllocated)) => LifecycleState::Stopped,
+            Ok(Ok(VmState::Running)) => LifecycleState::Running,
+            _ => LifecycleState::Uncertain,
+        }
+    }
 }
+
+const OUT_OF_STOCK_MESSAGE: &str =
+    "VM out of stock: the cloud provider has no capacity for this server type right now";
 
 fn unavailable(err: &str) -> Response {
     error!(error = %err, "Request unavailable");
-    let body = if err.starts_with(LIMIT_REFUSAL_PREFIX) {
+    let body = if err.starts_with(LIMIT_REFUSAL_PREFIX) || err.starts_with(OUT_OF_STOCK_MESSAGE) {
         err.to_owned()
     } else {
         "Service temporarily unavailable".to_owned()
