@@ -1036,14 +1036,17 @@ impl AppState {
 
         let started = Instant::now();
         let mut url = fallback.url.trim_end_matches('/').to_owned() + path;
+        let mut method = parts.method.clone();
+        let mut include_body = true;
         loop {
-            let result = self
+            let mut request = self
                 .http_client
-                .request(parts.method.clone(), &url)
-                .headers(headers.clone())
-                .body(body.clone())
-                .send()
-                .await;
+                .request(method.clone(), &url)
+                .headers(headers.clone());
+            if include_body {
+                request = request.body(body.clone());
+            }
+            let result = request.send().await;
             match result {
                 Ok(response)
                     if matches!(
@@ -1071,6 +1074,8 @@ impl AppState {
                         return Some(Ok(response));
                     };
                     url = next.to_string();
+                    method = reqwest::Method::GET;
+                    include_body = false;
                     tokio::time::sleep(fallback.redirect_delay).await;
                 }
                 other => return Some(other),

@@ -1456,16 +1456,20 @@ fn chat_request(body: &str) -> Request<Body> {
 
 async fn start_redirect_fallback() -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
-        .route("/attempt", post(|| async {
-            axum::http::Response::builder()
-                .status(StatusCode::SEE_OTHER)
-                .header(header::LOCATION, "/ready")
-                .body(Body::empty())
-                .unwrap()
-        }))
-        .route("/ready", post(|body: axum::body::Bytes| async move {
-            Json(serde_json::json!({"answer":"after-redirect","body":String::from_utf8_lossy(&body)}))
-        }))
+        .route(
+            "/attempt",
+            get(|| async {
+                axum::http::Response::builder()
+                    .status(StatusCode::SEE_OTHER)
+                    .header(header::LOCATION, "/ready")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/ready",
+            get(|| async { Json(serde_json::json!({"answer":"after-redirect"})) }),
+        )
         .fallback(post(|| async {
             axum::http::Response::builder()
                 .status(StatusCode::SEE_OTHER)
