@@ -1266,6 +1266,9 @@ async fn invalid_target_url_is_rejected_before_provider_lookup() {
         wake_on_completions_only: false,
         daily_limit_hours: 2.0,
         daily_state_file: None,
+        fallback_url: None,
+        fallback_bearer: None,
+        fallback_model: None,
         provider: provider.clone(),
     })
     .await;
@@ -1380,4 +1383,125 @@ async fn out_of_stock_start_leaves_vm_stopped_and_says_so() {
         ));
     }
     assert_eq!(provider.start_calls.load(Ordering::SeqCst), 2);
+}
+
+async fn start_echo_fallback() -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new().fallback(any(
+        |headers: HeaderMap, body: axum::body::Bytes| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            Json(serde_json::json!({
+                "auth": auth,
+                "body": String::from_utf8_lossy(&body),
+            }))
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (
+        url,
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }),
+    )
+}
+
+fn fallback_state(
+    provider: Arc<TestProvider>,
+    fallback_url: &str,
+    used_secs: u64,
+) -> Arc<AppState> {
+    let mut state = state_with_budget(provider, LifecycleState::Stopped, used_secs);
+    Arc::get_mut(&mut state).unwrap().ux.fallback = Some(super::Fallback {
+        url: fallback_url.to_owned(),
+        auth: Some("Bearer fallback-key".parse().unwrap()),
+        model: Some("fallback-model".to_owned()),
+    });
+    state
+}
+
+fn chat_request(body: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("host", "127.0.0.1")
+        .header("authorization", "Bearer client-key")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn out_of_stock_completion_is_answered_by_the_fallback_with_its_own_credentials() {
+    let (fallback_url, task) = start_echo_fallback().await;
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.out_of_stock = true;
+    let state = fallback_state(Arc::new(provider), &fallback_url, 0);
+
+    let response = handle_proxy(
+        State(state),
+        chat_request(r#"{"model":"qwen4-35b","messages":[]}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-serverlessify-fallback"], "1");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(echoed["auth"], "Bearer fallback-key");
+    let sent: serde_json::Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
+    assert_eq!(sent["model"], "fallback-model");
+    task.abort();
+}
+
+#[tokio::test]
+async fn daily_limit_completion_is_answered_by_the_fallback_and_the_vm_stays_off() {
+    let (fallback_url, task) = start_echo_fallback().await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let state = fallback_state(Arc::clone(&provider), &fallback_url, 7_200);
+
+    let response = handle_proxy(State(state), chat_request(r#"{"model":"x"}"#)).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn streaming_completion_falls_back_with_a_status_note_then_the_answer() {
+    let (fallback_url, task) = start_echo_fallback().await;
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.out_of_stock = true;
+    let state = fallback_state(Arc::new(provider), &fallback_url, 0);
+
+    let response = handle_proxy(
+        State(state),
+        chat_request(r#"{"model":"qwen4-35b","stream":true,"messages":[]}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("Answering from the fallback model"), "{text}");
+    assert!(text.contains("Bearer fallback-key"), "{text}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn without_a_fallback_out_of_stock_still_reports_the_outage() {
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.out_of_stock = true;
+    let state = state_with_budget(Arc::new(provider), LifecycleState::Stopped, 0);
+
+    let response = handle_proxy(State(state), chat_request(r#"{"model":"x"}"#)).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

@@ -23,6 +23,8 @@ done
 
 The proxy listens on `127.0.0.1:8130`. `run-qwen4-proxy.sh` reads the vLLM key from `qwen4.env` and the Scaleway key from `scw config get secret-key` at start and stores neither. It sets a 900 s idle timeout, a 900 s cold-start limit, a 10 s status interval, `--wake-on-completions-only`, and the default 2 h daily limit (`SERVERLESSIFY_DAILY_LIMIT_HOURS` overrides, usage kept in `~/.config/serverlessify/qwen4-daily.json`).
 
+Fallback: when Scaleway reports the GPU out of stock, or the daily limit is reached, completions go to the NexGate gateway (`http://127.0.0.1:4000`) as model `qwen36-kaggle` (the Kaggle T4 tier, `Qwen3-30B-A3B`). The gateway key is `QWEN4_FALLBACK_BEARER` in `qwen4.env`. If the Kaggle session is dead the gateway returns 5xx (relaunch: `kaggle kernels push -p ~/Repos/personal/modal-llm-serve/kaggle`, about 11 min to serve).
+
 Point a client at `http://127.0.0.1:8130/v1` with no credentials; the proxy adds the bearer. For omp, add this to `~/.omp/agent/models.yml`:
 
 ```yaml

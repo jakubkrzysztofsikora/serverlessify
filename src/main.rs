@@ -112,6 +112,19 @@ enum Commands {
         #[arg(long, env = "SERVERLESSIFY_DAILY_STATE_FILE")]
         daily_state_file: Option<PathBuf>,
 
+        /// OpenAI-compatible base URL that answers completions while the VM cannot start
+        /// (out of stock) or the daily limit is reached
+        #[arg(long, env = "SERVERLESSIFY_FALLBACK_URL")]
+        fallback_url: Option<String>,
+
+        /// Bearer token sent to the fallback URL
+        #[arg(long, env = "SERVERLESSIFY_FALLBACK_BEARER", hide_env_values = true)]
+        fallback_bearer: Option<String>,
+
+        /// Model name substituted into fallback requests
+        #[arg(long, env = "SERVERLESSIFY_FALLBACK_MODEL")]
+        fallback_model: Option<String>,
+
         // --- Azure Settings ---
         #[arg(long, env = "AZURE_TENANT_ID")]
         azure_tenant_id: Option<String>,
@@ -177,6 +190,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             wake_on_completions_only,
             daily_limit_hours,
             daily_state_file,
+            fallback_url,
+            fallback_bearer,
+            fallback_model,
             azure_tenant_id,
             azure_client_id,
             azure_client_secret,
@@ -225,6 +241,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 wake_on_completions_only,
                 daily_limit_hours,
                 daily_state_file,
+                fallback_url,
+                fallback_bearer,
+                fallback_model,
                 provider: cloud_provider,
             })
             .await?;

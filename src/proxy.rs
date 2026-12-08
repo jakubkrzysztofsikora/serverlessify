@@ -40,6 +40,9 @@ pub struct ProxyConfig {
     pub wake_on_completions_only: bool,
     pub daily_limit_hours: f64,
     pub daily_state_file: Option<PathBuf>,
+    pub fallback_url: Option<String>,
+    pub fallback_bearer: Option<String>,
+    pub fallback_model: Option<String>,
     pub provider: Arc<dyn CloudProvider>,
 }
 
@@ -70,11 +73,18 @@ struct AppState {
     budget: DailyBudget,
 }
 
+struct Fallback {
+    url: String,
+    auth: Option<HeaderValue>,
+    model: Option<String>,
+}
+
 struct ColdStartUx {
     upstream_auth: Option<HeaderValue>,
     status_interval: Duration,
     poll_interval: Duration,
     wake_on_completions_only: bool,
+    fallback: Option<Fallback>,
     progress: StdMutex<ColdStartProgress>,
 }
 
@@ -85,6 +95,7 @@ impl Default for ColdStartUx {
             status_interval: Duration::from_secs(10),
             poll_interval: Duration::from_secs(2),
             wake_on_completions_only: false,
+            fallback: None,
             progress: StdMutex::new(ColdStartProgress::default()),
         }
     }
@@ -313,10 +324,12 @@ impl AppState {
                             Err(_) => Err("Cold start timed out".to_owned()),
                         };
                         state.finish_cold_start(boot_result.is_ok());
-                        let next = if boot_result.is_ok() {
-                            LifecycleState::Running
-                        } else {
-                            state.lifecycle_after_failed_start().await
+                        let next = match &boot_result {
+                            Ok(()) => LifecycleState::Running,
+                            Err(message) if message == OUT_OF_STOCK_MESSAGE => {
+                                LifecycleState::Stopped
+                            }
+                            Err(_) => LifecycleState::Uncertain,
                         };
                         *state.lifecycle.lock().await = next;
                         sender.send_replace(Some(boot_result));
@@ -377,7 +390,7 @@ impl AppState {
             VmState::Stopped | VmState::StoppedAllocated => {
                 self.advance_phase(ColdStartPhase::PoweringOn);
                 self.provider.start_vm().await.map_err(|e| {
-                    if e.to_string().contains("out_of_stock") {
+                    if is_out_of_stock(&e) {
                         OUT_OF_STOCK_MESSAGE.to_owned()
                     } else {
                         format!("Failed to start VM: {e}")
@@ -508,10 +521,41 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
                 "The upstream bearer token is not a valid header value",
             )
         })?;
+    let fallback = match cfg.fallback_url.filter(|url| !url.is_empty()) {
+        Some(url) => {
+            if let Err(message) = validate_target_url(&url) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
+            }
+            let auth = cfg
+                .fallback_bearer
+                .filter(|token| !token.is_empty())
+                .map(|token| {
+                    HeaderValue::from_str(&format!("Bearer {token}")).map(|mut value| {
+                        value.set_sensitive(true);
+                        value
+                    })
+                })
+                .transpose()
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "The fallback bearer token is not a valid header value",
+                    )
+                })?;
+            info!(fallback = %url, "Fallback upstream configured");
+            Some(Fallback {
+                url,
+                auth,
+                model: cfg.fallback_model.filter(|model| !model.is_empty()),
+            })
+        }
+        None => None,
+    };
     let ux = ColdStartUx {
         upstream_auth,
         status_interval: Duration::from_secs(cfg.status_interval_secs.max(1)),
         wake_on_completions_only: cfg.wake_on_completions_only,
+        fallback,
         ..ColdStartUx::default()
     };
 
@@ -962,11 +1006,156 @@ impl AppState {
         })
     }
 
-    async fn lifecycle_after_failed_start(&self) -> LifecycleState {
-        match tokio::time::timeout(self.cold_start_timeout, self.provider.get_status()).await {
-            Ok(Ok(VmState::Stopped | VmState::StoppedAllocated)) => LifecycleState::Stopped,
-            Ok(Ok(VmState::Running)) => LifecycleState::Running,
-            _ => LifecycleState::Uncertain,
+    /// Sends a completion to the fallback upstream; `None` when no fallback is configured. The
+    /// client's own credentials and the VM bearer are never forwarded.
+    async fn send_fallback(
+        &self,
+        parts: &Parts,
+        body: &Bytes,
+    ) -> Option<Result<reqwest::Response, reqwest::Error>> {
+        let fallback = self.ux.fallback.as_ref()?;
+        let path = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/");
+        let url = format!("{}{}", fallback.url.trim_end_matches('/'), path);
+        let body = match &fallback.model {
+            Some(model) => with_model(body, model),
+            None => body.clone(),
+        };
+        let mut headers = self.upstream_headers(parts, true, true);
+        headers.remove(header::AUTHORIZATION);
+        if let Some(auth) = &fallback.auth {
+            headers.insert(header::AUTHORIZATION, auth.clone());
+        }
+        Some(
+            self.http_client
+                .request(parts.method.clone(), url)
+                .headers(headers)
+                .body(body)
+                .send()
+                .await,
+        )
+    }
+}
+
+fn is_out_of_stock(error: &CloudError) -> bool {
+    let CloudError::Api { status: 412, body } = error else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(|t| t.as_str())
+                .map(str::to_owned)
+        })
+        .as_deref()
+        == Some("out_of_stock")
+}
+
+fn fallback_eligible(err: &str) -> bool {
+    err.starts_with(LIMIT_REFUSAL_PREFIX) || err == OUT_OF_STOCK_MESSAGE
+}
+
+fn with_model(body: &Bytes, model: &str) -> Bytes {
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(mut value) if value.is_object() => {
+            value["model"] = serde_json::Value::String(model.to_owned());
+            serde_json::to_vec(&value)
+                .map(Bytes::from)
+                .unwrap_or_else(|_| body.clone())
+        }
+        _ => body.clone(),
+    }
+}
+
+async fn forward_fallback(
+    state: &Arc<AppState>,
+    guard: InFlightGuard,
+    parts: &Parts,
+    body: &Bytes,
+    reason: &str,
+) -> Option<Response> {
+    let result = state.send_fallback(parts, body).await?;
+    warn!(reason, "VM unavailable; answering from fallback");
+    let resp = match result {
+        Ok(resp) => resp,
+        Err(error) => {
+            warn!(%error, "Fallback request failed");
+            return Some((StatusCode::BAD_GATEWAY, "Fallback request failed").into_response());
+        }
+    };
+    let mut headers = resp.headers().clone();
+    strip_hop_by_hop(&mut headers);
+    let mut builder = Response::builder()
+        .status(resp.status())
+        .header("x-serverlessify-fallback", "1");
+    for (key, value) in &headers {
+        builder = builder.header(key, value);
+    }
+    let stream = resp.bytes_stream().inspect(move |_| {
+        let _ = &guard;
+    });
+    Some(
+        builder
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    )
+}
+
+async fn relay_fallback(
+    id: &str,
+    model: &str,
+    seq: u64,
+    reason: &str,
+    result: Result<reqwest::Response, reqwest::Error>,
+    tx: &mpsc::Sender<Bytes>,
+) {
+    warn!(reason, "VM unavailable; answering from fallback");
+    let note = format!("{reason}. Answering from the fallback model.\n\n");
+    if tx
+        .send(sse::status_chunk(id, model, seq, &note))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let resp = match result {
+        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            let _ = tx
+                .send(sse::error_events(&sse::upstream_error_message(
+                    status, &text,
+                )))
+                .await;
+            return;
+        }
+        Err(error) => {
+            warn!(%error, "Fallback request failed");
+            let _ = tx.send(sse::error_events("fallback request failed")).await;
+            return;
+        }
+    };
+    let mut chunks = resp.bytes_stream();
+    while let Some(next) = chunks.next().await {
+        match next {
+            Ok(chunk) => {
+                if tx.send(chunk).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                warn!(%error, "Fallback stream failed");
+                let _ = tx
+                    .send(sse::error_events("fallback stream interrupted"))
+                    .await;
+                return;
+            }
         }
     }
 }
@@ -1028,7 +1217,14 @@ async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Respo
 
     match state.ensure_awake().await {
         Ok(()) => forward_upstream(state, guard, parts, UpstreamBody::Buffered(body)).await,
-        Err(err) => unavailable(&err),
+        Err(err) => {
+            if fallback_eligible(&err) {
+                if let Some(response) = forward_fallback(&state, guard, &parts, &body, &err).await {
+                    return response;
+                }
+            }
+            unavailable(&err)
+        }
     }
 }
 async fn forward_upstream(
@@ -1148,6 +1344,12 @@ async fn relay_after_cold_start(
     };
 
     if let Err(err) = woke {
+        if fallback_eligible(&err) {
+            if let Some(result) = state.send_fallback(parts, &body).await {
+                relay_fallback(&id, model, seq, &err, result, &tx).await;
+                return;
+            }
+        }
         error!(error = %err, "Request unavailable");
         let _ = tx
             .send(sse::error_events(&sse::public_cold_start_error(&err)))
