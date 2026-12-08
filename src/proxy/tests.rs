@@ -1,0 +1,1194 @@
+use super::{
+    handle_proxy, handle_register, spawn_idle_watcher, AppState, ColdStartUx, LifecycleState,
+    RegisterPayload,
+};
+use crate::cloud::{CloudError, CloudProvider, VmState};
+use async_trait::async_trait;
+use axum::{
+    body::Body,
+    extract::State,
+    http::{HeaderMap, Request, StatusCode},
+    response::IntoResponse,
+    routing::{any, get},
+    Json, Router,
+};
+use futures_util::StreamExt;
+use std::net::IpAddr;
+use std::{
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Mutex, Notify, RwLock};
+
+struct TestProvider {
+    state: Mutex<VmState>,
+    public_ip: Mutex<Option<IpAddr>>,
+    status_delay: Mutex<Duration>,
+    status_delay_from_call: AtomicUsize,
+    status_calls: AtomicUsize,
+    stop_delay: Mutex<Duration>,
+    start_calls: AtomicUsize,
+    stop_calls: AtomicUsize,
+    start_started: Notify,
+    start_release: Notify,
+    stop_started: Notify,
+    stop_state_after_accept: Mutex<VmState>,
+    gate_start: bool,
+}
+
+impl TestProvider {
+    fn new(state: VmState, gate_start: bool, gate_stop: bool) -> Self {
+        Self {
+            state: Mutex::new(state),
+            public_ip: Mutex::new(None),
+            status_delay: Mutex::new(Duration::ZERO),
+            status_delay_from_call: AtomicUsize::new(1),
+            status_calls: AtomicUsize::new(0),
+            stop_delay: Mutex::new(Duration::ZERO),
+            start_calls: AtomicUsize::new(0),
+            stop_calls: AtomicUsize::new(0),
+            start_started: Notify::new(),
+            start_release: Notify::new(),
+            stop_started: Notify::new(),
+            stop_state_after_accept: Mutex::new(if gate_stop {
+                VmState::Stopping
+            } else {
+                VmState::Stopped
+            }),
+            gate_start,
+        }
+    }
+}
+
+#[async_trait]
+impl CloudProvider for TestProvider {
+    fn name(&self) -> &'static str {
+        "test"
+    }
+
+    async fn get_status(&self) -> Result<VmState, CloudError> {
+        let call = self.status_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if call >= self.status_delay_from_call.load(Ordering::SeqCst) {
+            let delay = *self.status_delay.lock().await;
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
+        Ok(*self.state.lock().await)
+    }
+
+    async fn get_public_ip(&self) -> Result<Option<IpAddr>, CloudError> {
+        Ok(*self.public_ip.lock().await)
+    }
+
+    async fn start_vm(&self) -> Result<(), CloudError> {
+        self.start_calls.fetch_add(1, Ordering::SeqCst);
+        *self.state.lock().await = VmState::Starting;
+        if self.gate_start {
+            self.start_started.notify_one();
+            self.start_release.notified().await;
+        }
+        *self.state.lock().await = VmState::Running;
+        Ok(())
+    }
+
+    async fn stop_vm(&self) -> Result<(), CloudError> {
+        self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        let next_state = *self.stop_state_after_accept.lock().await;
+        *self.state.lock().await = next_state;
+        self.stop_started.notify_one();
+        let delay = *self.stop_delay.lock().await;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        Ok(())
+    }
+}
+
+fn test_state(
+    provider: Arc<TestProvider>,
+    target_url: &str,
+    lifecycle: LifecycleState,
+    idle_timeout: Duration,
+    cold_start_timeout: Duration,
+    admin_token: Option<&str>,
+) -> Arc<AppState> {
+    test_state_with_proxy_token(
+        provider,
+        target_url,
+        lifecycle,
+        idle_timeout,
+        cold_start_timeout,
+        admin_token,
+        None,
+    )
+}
+
+fn test_state_with_proxy_token(
+    provider: Arc<TestProvider>,
+    target_url: &str,
+    lifecycle: LifecycleState,
+    idle_timeout: Duration,
+    cold_start_timeout: Duration,
+    admin_token: Option<&str>,
+    proxy_token: Option<&str>,
+) -> Arc<AppState> {
+    Arc::new(AppState {
+        provider,
+        target_url: RwLock::new(target_url.to_owned()),
+        health_path: "/health".to_owned(),
+        idle_timeout,
+        cold_start_timeout,
+        admin_token: admin_token.map(str::to_owned),
+        proxy_token: proxy_token.map(str::to_owned),
+        http_client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        health_client: reqwest::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap(),
+        in_flight: AtomicUsize::new(0),
+        last_activity_epoch: AtomicU64::new(AppState::now_epoch()),
+        lifecycle: Mutex::new(lifecycle),
+        ready_notify: Notify::new(),
+        ux: ColdStartUx::default(),
+    })
+}
+
+fn registration_headers(token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-serverlessify-token", token.parse().unwrap());
+    headers
+}
+
+fn get_request(path: &str) -> Request<Body> {
+    Request::builder().uri(path).body(Body::empty()).unwrap()
+}
+
+async fn start_upstream() -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .fallback(any(|| async { "proxied" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{address}"), task)
+}
+async fn start_upstream_with_stream(
+    stream_started: Arc<Notify>,
+    stream_release: Arc<Notify>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route(
+            "/stream",
+            get({
+                move || {
+                    let stream_started = Arc::clone(&stream_started);
+                    let stream_release = Arc::clone(&stream_release);
+                    async move {
+                        let stream = futures_util::stream::unfold(
+                            (stream_started, stream_release, 0_u8),
+                            |(started, release, phase)| async move {
+                                match phase {
+                                    0 => {
+                                        started.notify_one();
+                                        Some((
+                                            Ok::<_, std::io::Error>(b"first".to_vec()),
+                                            (started, release, 1),
+                                        ))
+                                    }
+                                    1 => {
+                                        release.notified().await;
+                                        Some((
+                                            Ok::<_, std::io::Error>(b"last".to_vec()),
+                                            (started, release, 2),
+                                        ))
+                                    }
+                                    _ => None,
+                                }
+                            },
+                        );
+                        Body::from_stream(stream)
+                    }
+                }
+            }),
+        )
+        .fallback(any(|| async { "proxied" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{address}"), task)
+}
+
+async fn start_upstream_with_disconnect(
+    slow_started: Arc<Notify>,
+    slow_release: Arc<Notify>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let slow_started = Arc::clone(&slow_started);
+            let slow_release = Arc::clone(&slow_release);
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                loop {
+                    let bytes = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(bytes) => bytes,
+                    };
+                    request.extend_from_slice(&buffer[..bytes]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+
+                let request_line = String::from_utf8_lossy(&request);
+                if request_line.starts_with("GET /slow ") {
+                    slow_started.notify_one();
+                    slow_release.notified().await;
+                    return;
+                }
+
+                let body = if request_line.starts_with("GET /health ") {
+                    "ok"
+                } else {
+                    "proxied"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{address}"), task)
+}
+
+#[tokio::test]
+async fn registration_requires_authorization() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    let initial_target = "http://192.0.2.10:8000";
+    let state = test_state(
+        provider,
+        initial_target,
+        LifecycleState::Running,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        None,
+    );
+    let response = handle_register(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Json(RegisterPayload {
+            target_url: "http://192.0.2.10:8000".to_owned(),
+        }),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(*state.target_url.read().await, initial_target);
+
+    let protected_state = test_state(
+        Arc::new(TestProvider::new(VmState::Running, false, false)),
+        initial_target,
+        LifecycleState::Running,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        Some("expected-token"),
+    );
+    let response = handle_register(
+        State(Arc::clone(&protected_state)),
+        registration_headers("wrong-token"),
+        Json(RegisterPayload {
+            target_url: initial_target.to_owned(),
+        }),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(*protected_state.target_url.read().await, initial_target);
+}
+#[test]
+fn registration_rejects_client_supplied_metadata() {
+    let payload = serde_json::from_value::<RegisterPayload>(serde_json::json!({
+        "target_url": "http://192.0.2.10:8000",
+        "metadata": { "public_ip": "192.0.2.10" }
+    }));
+
+    assert!(payload.is_err());
+}
+
+#[tokio::test]
+async fn registration_without_public_ip_accepts_loopback_target() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    let target_url = "http://127.0.0.1:8000";
+    let state = test_state(
+        provider,
+        target_url,
+        LifecycleState::Running,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        Some("test-registration-key"),
+    );
+    let response = handle_register(
+        State(Arc::clone(&state)),
+        registration_headers("test-registration-key"),
+        Json(RegisterPayload {
+            target_url: target_url.to_owned(),
+        }),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(*state.target_url.read().await, target_url);
+}
+
+#[tokio::test]
+async fn registration_rejects_target_not_matching_provider_ip() {
+    let initial_target = "http://192.0.2.9:8000";
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    *provider.public_ip.lock().await = Some("192.0.2.9".parse().unwrap());
+    let state = test_state(
+        provider,
+        initial_target,
+        LifecycleState::Running,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        Some("test-registration-key"),
+    );
+    let response = handle_register(
+        State(Arc::clone(&state)),
+        registration_headers("test-registration-key"),
+        Json(RegisterPayload {
+            target_url: "http://192.0.2.10:8000".to_owned(),
+        }),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(*state.target_url.read().await, initial_target);
+}
+
+#[tokio::test]
+async fn registration_retries_when_provider_ip_is_unavailable() {
+    let initial_target = "http://192.0.2.9:8000";
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    let state = test_state(
+        provider,
+        initial_target,
+        LifecycleState::Running,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        Some("test-registration-key"),
+    );
+    let response = handle_register(
+        State(Arc::clone(&state)),
+        registration_headers("test-registration-key"),
+        Json(RegisterPayload {
+            target_url: "http://192.0.2.10:8000".to_owned(),
+        }),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(*state.target_url.read().await, initial_target);
+}
+
+#[tokio::test]
+async fn registration_rejects_untrusted_target() {
+    let initial_target = "http://192.0.2.10:8000";
+    let rejected_targets = [
+        "http://203.0.113.8:8000",
+        "http://192.0.2.10:9000",
+        "https://192.0.2.10:8000",
+        "http://192.0.2.10:8000/api",
+        "http://user:pass@192.0.2.10:8000",
+    ];
+
+    for target_url in rejected_targets {
+        let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+        *provider.public_ip.lock().await = Some("192.0.2.10".parse().unwrap());
+        let state = test_state(
+            provider,
+            initial_target,
+            LifecycleState::Running,
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            Some("test-registration-key"),
+        );
+        let response = handle_register(
+            State(Arc::clone(&state)),
+            registration_headers("test-registration-key"),
+            Json(RegisterPayload {
+                target_url: target_url.to_owned(),
+            }),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{target_url}");
+        assert_eq!(
+            *state.target_url.read().await,
+            initial_target,
+            "{target_url}"
+        );
+    }
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    *provider.public_ip.lock().await = Some("192.0.2.10".parse().unwrap());
+    let state = test_state(
+        provider,
+        "http://192.0.2.9:8000",
+        LifecycleState::Running,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        Some("test-registration-key"),
+    );
+    let response = handle_register(
+        State(Arc::clone(&state)),
+        registration_headers("test-registration-key"),
+        Json(RegisterPayload {
+            target_url: "http://192.0.2.10:8000".to_owned(),
+        }),
+    )
+    .await
+    .into_response();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(*state.target_url.read().await, "http://192.0.2.10:8000");
+}
+
+#[tokio::test]
+async fn request_waits_for_idle_stop_before_restart() {
+    let (target_url, upstream_task) = start_upstream().await;
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, true));
+    let state = test_state(
+        Arc::clone(&provider),
+        &target_url,
+        LifecycleState::Running,
+        Duration::from_secs(1),
+        Duration::from_secs(30),
+        None,
+    );
+    state.last_activity_epoch.store(0, Ordering::Relaxed);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_secs(15));
+
+    tokio::time::timeout(Duration::from_secs(2), provider.stop_started.notified())
+        .await
+        .unwrap();
+    assert_eq!(*provider.state.lock().await, VmState::Stopping);
+
+    let mut request = Box::pin(handle_proxy(State(Arc::clone(&state)), get_request("/")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut request)
+            .await
+            .is_err(),
+        "request completed before provider stop completed"
+    );
+
+    *provider.state.lock().await = VmState::Stopped;
+    let response = tokio::time::timeout(Duration::from_secs(4), request)
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*provider.state.lock().await, VmState::Running);
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn streamed_response_keeps_request_in_flight_until_body_finishes() {
+    let stream_started = Arc::new(Notify::new());
+    let stream_release = Arc::new(Notify::new());
+    let (target_url, upstream_task) =
+        start_upstream_with_stream(Arc::clone(&stream_started), Arc::clone(&stream_release)).await;
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    let state = test_state(
+        Arc::clone(&provider),
+        &target_url,
+        LifecycleState::Running,
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        None,
+    );
+    let response = handle_proxy(State(Arc::clone(&state)), get_request("/stream")).await;
+
+    tokio::time::timeout(Duration::from_secs(2), stream_started.notified())
+        .await
+        .unwrap();
+    assert_eq!(state.in_flight.load(Ordering::SeqCst), 1);
+
+    let mut body = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(2), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.as_ref(), b"first");
+
+    let mut next = Box::pin(body.next());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut next)
+            .await
+            .is_err(),
+        "stream completed before the upstream released its final chunk"
+    );
+    assert_eq!(state.in_flight.load(Ordering::SeqCst), 1);
+
+    stream_release.notify_one();
+    let last = tokio::time::timeout(Duration::from_secs(2), &mut next)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(last.as_ref(), b"last");
+    drop(next);
+    assert!(tokio::time::timeout(Duration::from_secs(2), body.next())
+        .await
+        .unwrap()
+        .is_none());
+    drop(body);
+    assert_eq!(state.in_flight.load(Ordering::SeqCst), 0);
+    let response = handle_proxy(State(Arc::clone(&state)), get_request("/stream")).await;
+    tokio::time::timeout(Duration::from_secs(2), stream_started.notified())
+        .await
+        .unwrap();
+    let mut abandoned_body = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(2), abandoned_body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.as_ref(), b"first");
+    assert_eq!(state.in_flight.load(Ordering::SeqCst), 1);
+    drop(abandoned_body);
+    assert_eq!(state.in_flight.load(Ordering::SeqCst), 0);
+    stream_release.notify_one();
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn idle_stop_confirmation_bounds_slow_status_queries() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, true));
+    *provider.status_delay.lock().await = Duration::from_secs(2);
+    let state = test_state(
+        provider,
+        "http://127.0.0.1:1",
+        LifecycleState::Stopping,
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+        None,
+    );
+
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            state.wait_for_vm_stopped(Instant::now()),
+        )
+        .await,
+        Ok(Err(VmState::Unknown))
+    ));
+}
+
+#[tokio::test]
+async fn idle_stop_confirmation_does_not_reuse_stale_running_status() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, true));
+    *provider.status_delay.lock().await = Duration::from_secs(2);
+    provider.status_delay_from_call.store(2, Ordering::SeqCst);
+    let state = test_state(
+        provider.clone(),
+        "http://127.0.0.1:1",
+        LifecycleState::Stopping,
+        Duration::from_secs(1),
+        Duration::from_millis(1500),
+        None,
+    );
+
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            state.wait_for_vm_stopped(Instant::now()),
+        )
+        .await,
+        Ok(Err(VmState::Unknown))
+    ));
+    assert_eq!(provider.status_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn idle_stop_request_is_bounded() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, true));
+    *provider.stop_delay.lock().await = Duration::from_secs(2);
+    let state = test_state(
+        Arc::clone(&provider),
+        "http://127.0.0.1:1",
+        LifecycleState::Running,
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+        None,
+    );
+    state.last_activity_epoch.store(0, Ordering::Relaxed);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+
+    tokio::time::timeout(Duration::from_secs(2), provider.stop_started.notified())
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_millis(500),
+        handle_proxy(State(Arc::clone(&state)), get_request("/")),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(matches!(
+        &*state.lifecycle.lock().await,
+        LifecycleState::Uncertain
+    ));
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn idle_stop_request_timeout_retries_when_vm_remains_running() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, true));
+    *provider.stop_state_after_accept.lock().await = VmState::Running;
+    *provider.stop_delay.lock().await = Duration::from_secs(2);
+    let state = test_state(
+        Arc::clone(&provider),
+        "http://127.0.0.1:1",
+        LifecycleState::Running,
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+        None,
+    );
+    state.last_activity_epoch.store(0, Ordering::Relaxed);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if provider.stop_calls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(provider.stop_calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn idle_stop_confirmation_timeout_retries_after_status_recovers() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, true));
+    *provider.stop_state_after_accept.lock().await = VmState::Running;
+    *provider.status_delay.lock().await = Duration::from_secs(2);
+    let state = test_state(
+        Arc::clone(&provider),
+        "http://127.0.0.1:1",
+        LifecycleState::Running,
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+        None,
+    );
+    state.last_activity_epoch.store(0, Ordering::Relaxed);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(250));
+
+    tokio::time::timeout(Duration::from_secs(2), provider.stop_started.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if provider.status_calls.load(Ordering::SeqCst) > 0
+                && !matches!(&*state.lifecycle.lock().await, LifecycleState::Stopping)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    *provider.status_delay.lock().await = Duration::ZERO;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if provider.stop_calls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(provider.stop_calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn upstream_failure_keeps_idle_shutdown_retryable() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    let state = test_state(
+        Arc::clone(&provider),
+        "http://127.0.0.1:1",
+        LifecycleState::Running,
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+        None,
+    );
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+
+    let response = handle_proxy(State(Arc::clone(&state)), get_request("/")).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = response
+        .into_body()
+        .into_data_stream()
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(body.as_ref(), b"Upstream request failed");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if provider.stop_calls.load(Ordering::SeqCst) >= 1
+                && matches!(&*state.lifecycle.lock().await, LifecycleState::Stopped)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn idle_stop_retries_when_provider_still_reports_running() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, true));
+    *provider.stop_state_after_accept.lock().await = VmState::Running;
+    let state = test_state(
+        Arc::clone(&provider),
+        "http://127.0.0.1:1",
+        LifecycleState::Running,
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+        None,
+    );
+    state.last_activity_epoch.store(0, Ordering::Relaxed);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+
+    tokio::time::timeout(Duration::from_secs(2), provider.stop_started.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if provider.stop_calls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(provider.stop_calls.load(Ordering::SeqCst) >= 2);
+    assert_eq!(*provider.state.lock().await, VmState::Running);
+}
+
+#[tokio::test]
+async fn concurrent_requests_share_one_cold_start() {
+    let (target_url, upstream_task) = start_upstream().await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, true, false));
+    let state = test_state(
+        Arc::clone(&provider),
+        &target_url,
+        LifecycleState::Stopped,
+        Duration::from_secs(60),
+        Duration::from_secs(2),
+        None,
+    );
+    let mut requests = (0..12)
+        .map(|_| {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move { handle_proxy(State(state), get_request("/")).await.status() })
+        })
+        .collect::<Vec<_>>();
+
+    tokio::time::timeout(Duration::from_secs(2), provider.start_started.notified())
+        .await
+        .unwrap();
+    for request in &mut requests {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), request)
+                .await
+                .is_err(),
+            "request completed before VM start finished"
+        );
+    }
+    provider.start_release.notify_one();
+
+    for request in requests {
+        let status = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn unknown_or_stopping_vm_never_triggers_start() {
+    for vm_state in [VmState::Unknown, VmState::Stopping] {
+        let provider = Arc::new(TestProvider::new(vm_state, false, false));
+        let state = test_state(
+            Arc::clone(&provider),
+            "http://127.0.0.1:1",
+            LifecycleState::Stopped,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            None,
+        );
+        let response = handle_proxy(State(Arc::clone(&state)), get_request("/"))
+            .await
+            .into_response();
+
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{vm_state:?}"
+        );
+        assert_eq!(
+            provider.start_calls.load(Ordering::SeqCst),
+            0,
+            "{vm_state:?}"
+        );
+        assert!(matches!(
+            &*state.lifecycle.lock().await,
+            LifecycleState::Uncertain
+        ));
+    }
+}
+#[tokio::test]
+async fn cancelled_start_leader_does_not_strand_waiters() {
+    let (target_url, upstream_task) = start_upstream().await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, true, false));
+    let state = test_state(
+        Arc::clone(&provider),
+        &target_url,
+        LifecycleState::Stopped,
+        Duration::from_secs(60),
+        Duration::from_secs(2),
+        None,
+    );
+    let leader = tokio::spawn(handle_proxy(State(Arc::clone(&state)), get_request("/")));
+
+    tokio::time::timeout(Duration::from_secs(2), provider.start_started.notified())
+        .await
+        .unwrap();
+    leader.abort();
+    let Err(error) = leader.await else {
+        panic!("cancelled leader completed");
+    };
+    assert!(error.is_cancelled());
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+
+    let mut waiter = Box::pin(handle_proxy(State(Arc::clone(&state)), get_request("/")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut waiter)
+            .await
+            .is_err(),
+        "waiter completed before VM start finished"
+    );
+
+    provider.start_release.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        &*state.lifecycle.lock().await,
+        LifecycleState::Running
+    ));
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn upstream_failure_does_not_overwrite_cold_start() {
+    let slow_started = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    let (target_url, upstream_task) =
+        start_upstream_with_disconnect(Arc::clone(&slow_started), Arc::clone(&slow_release)).await;
+    let provider = Arc::new(TestProvider::new(VmState::Running, true, false));
+    let state = test_state(
+        Arc::clone(&provider),
+        &target_url,
+        LifecycleState::Running,
+        Duration::from_secs(60),
+        Duration::from_secs(2),
+        None,
+    );
+    let slow_request = tokio::spawn(handle_proxy(
+        State(Arc::clone(&state)),
+        get_request("/slow"),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), slow_started.notified())
+        .await
+        .unwrap();
+    *provider.state.lock().await = VmState::Stopped;
+    *state.lifecycle.lock().await = LifecycleState::Stopped;
+
+    let wake_request = tokio::spawn(handle_proxy(State(Arc::clone(&state)), get_request("/")));
+    tokio::time::timeout(Duration::from_secs(2), provider.start_started.notified())
+        .await
+        .unwrap();
+
+    slow_release.notify_one();
+    let failure = tokio::time::timeout(Duration::from_secs(2), slow_request)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_response();
+    assert_eq!(failure.status(), StatusCode::BAD_GATEWAY);
+    assert!(matches!(
+        &*state.lifecycle.lock().await,
+        LifecycleState::Starting(_)
+    ));
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+
+    provider.start_release.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(2), wake_request)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        &*state.lifecycle.lock().await,
+        LifecycleState::Running
+    ));
+    upstream_task.abort();
+}
+#[tokio::test]
+async fn uncertain_state_reconciles_while_a_request_is_in_flight() {
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    let state = test_state(
+        Arc::clone(&provider),
+        "http://127.0.0.1:1",
+        LifecycleState::Uncertain,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        None,
+    );
+    let guard = super::InFlightGuard::new(Arc::clone(&state), true);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+
+    tokio::time::timeout(Duration::from_millis(200), async {
+        while provider.status_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("uncertain state was not reconciled");
+    assert!(matches!(
+        &*state.lifecycle.lock().await,
+        LifecycleState::Running
+    ));
+
+    drop(guard);
+}
+
+#[tokio::test]
+async fn cold_start_timeout_bounds_provider_status_check() {
+    let (target_url, upstream_task) = start_upstream().await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    *provider.status_delay.lock().await = Duration::from_secs(1);
+    let state = test_state(
+        Arc::clone(&provider),
+        &target_url,
+        LifecycleState::Stopped,
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+        None,
+    );
+
+    let response = tokio::time::timeout(
+        Duration::from_millis(200),
+        handle_proxy(State(Arc::clone(&state)), get_request("/")),
+    )
+    .await
+    .expect("cold start exceeded its configured timeout");
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+    upstream_task.abort();
+}
+#[test]
+fn non_loopback_listener_requires_proxy_auth() {
+    let public = "0.0.0.0:8080".parse().unwrap();
+    let loopback = "127.0.0.1:8080".parse().unwrap();
+
+    assert!(super::validate_proxy_listener(public, None).is_err());
+    assert!(super::validate_proxy_listener(public, Some("proxy-token")).is_ok());
+    assert!(super::validate_proxy_listener(loopback, None).is_ok());
+}
+
+#[tokio::test]
+async fn unauthenticated_proxy_request_does_not_wake_vm() {
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let state = test_state_with_proxy_token(
+        Arc::clone(&provider),
+        "http://127.0.0.1:1",
+        LifecycleState::Stopped,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        None,
+        Some("proxy-token"),
+    );
+    let request = Request::builder()
+        .uri("/")
+        .header("x-serverlessify-proxy-token", "wrong-token")
+        .body(Body::empty())
+        .unwrap();
+
+    let response = handle_proxy(State(Arc::clone(&state)), request).await;
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state.in_flight.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn proxy_token_is_not_forwarded_upstream() {
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route(
+            "/",
+            get(|headers: HeaderMap| async move {
+                if headers.contains_key("x-serverlessify-proxy-token") {
+                    "leaked"
+                } else {
+                    "clean"
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_url = format!("http://{}", listener.local_addr().unwrap());
+    let upstream_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let state = test_state_with_proxy_token(
+        Arc::new(TestProvider::new(VmState::Running, false, false)),
+        &target_url,
+        LifecycleState::Running,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        None,
+        Some("proxy-token"),
+    );
+    let request = Request::builder()
+        .uri("/")
+        .header("x-serverlessify-proxy-token", "proxy-token")
+        .body(Body::empty())
+        .unwrap();
+
+    let response = handle_proxy(State(state), request).await;
+    let body = response
+        .into_body()
+        .into_data_stream()
+        .next()
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(body.as_ref(), b"clean");
+    upstream_task.abort();
+}
+
+#[test]
+fn initial_provider_states_are_conservative() {
+    assert!(matches!(
+        super::lifecycle_for_initial_status(&Ok(VmState::Running)),
+        LifecycleState::Running
+    ));
+    assert!(matches!(
+        super::lifecycle_for_initial_status(&Ok(VmState::Stopped)),
+        LifecycleState::Stopped
+    ));
+    assert!(matches!(
+        super::lifecycle_for_initial_status(&Ok(VmState::StoppedAllocated)),
+        LifecycleState::Stopped
+    ));
+    for status in [
+        VmState::Starting,
+        VmState::Stopping,
+        VmState::Unknown,
+    ] {
+        assert!(matches!(
+            super::lifecycle_for_initial_status(&Ok(status)),
+            LifecycleState::Uncertain
+        ));
+    }
+    let unavailable = Err(CloudError::Auth("unavailable".into()));
+    assert!(matches!(
+        super::lifecycle_for_initial_status(&unavailable),
+        LifecycleState::Uncertain
+    ));
+}
+
+#[tokio::test]
+async fn stopped_allocated_vm_starts_before_forwarding() {
+    let (target_url, upstream_task) = start_upstream().await;
+    let provider = Arc::new(TestProvider::new(
+        VmState::StoppedAllocated,
+        false,
+        false,
+    ));
+    let state = test_state(
+        Arc::clone(&provider),
+        &target_url,
+        LifecycleState::Stopped,
+        Duration::from_secs(60),
+        Duration::from_secs(1),
+        None,
+    );
+
+    let response = handle_proxy(State(state), get_request("/")).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+    upstream_task.abort();
+}

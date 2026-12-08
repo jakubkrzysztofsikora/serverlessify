@@ -1,0 +1,1027 @@
+use axum::{
+    body::{to_bytes, Body, Bytes},
+    extract::{Request, State},
+    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{any, get, post},
+    Json, Router,
+};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex, MutexGuard,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
+use tracing::{error, info, warn};
+
+use crate::cloud::{CloudError, CloudProvider, VmState};
+
+mod progress;
+mod sse;
+use progress::{ColdStartPhase, ColdStartProgress, LifecycleLabel, StatusTracker};
+
+pub struct ProxyConfig {
+    pub listen: SocketAddr,
+    pub target_url: String,
+    pub health_path: String,
+    pub idle_timeout_secs: u64,
+    pub cold_start_timeout_secs: u64,
+    pub admin_token: Option<String>,
+    pub proxy_token: Option<String>,
+    pub upstream_bearer: Option<String>,
+    pub status_interval_secs: u64,
+    pub wake_on_completions_only: bool,
+    pub provider: Arc<dyn CloudProvider>,
+}
+
+enum LifecycleState {
+    Running,
+    Starting(watch::Receiver<Option<Result<(), String>>>),
+    Stopping,
+    Uncertain,
+    Stopped,
+}
+
+struct AppState {
+    provider: Arc<dyn CloudProvider>,
+    target_url: RwLock<String>,
+    health_path: String,
+    idle_timeout: Duration,
+    cold_start_timeout: Duration,
+    admin_token: Option<String>,
+    proxy_token: Option<String>,
+    http_client: reqwest::Client,
+    health_client: reqwest::Client,
+    in_flight: AtomicUsize,
+    last_activity_epoch: AtomicU64,
+    lifecycle: Mutex<LifecycleState>,
+    ready_notify: Notify,
+    ux: ColdStartUx,
+}
+
+struct ColdStartUx {
+    upstream_auth: Option<HeaderValue>,
+    status_interval: Duration,
+    poll_interval: Duration,
+    wake_on_completions_only: bool,
+    progress: StdMutex<ColdStartProgress>,
+}
+
+impl Default for ColdStartUx {
+    fn default() -> Self {
+        Self {
+            upstream_auth: None,
+            status_interval: Duration::from_secs(10),
+            poll_interval: Duration::from_secs(2),
+            wake_on_completions_only: false,
+            progress: StdMutex::new(ColdStartProgress::default()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    Healthy,
+    ServiceStarting,
+    VmUnreachable,
+}
+
+fn is_connection_refused(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(error);
+    while let Some(current) = source {
+        if current
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    false
+}
+
+/// A refused connection means the host answered, so only the service is missing; any other connect
+/// failure means nothing is answering yet. Connected-then-closed or slow replies are a loading service.
+fn classify_probe_error(error: &reqwest::Error) -> Probe {
+    if error.is_connect() && !is_connection_refused(error) {
+        Probe::VmUnreachable
+    } else {
+        Probe::ServiceStarting
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterPayload {
+    target_url: String,
+}
+
+#[derive(Serialize)]
+struct RegisterResponse {
+    status: &'static str,
+    target_url: String,
+}
+
+struct InFlightGuard {
+    state: Arc<AppState>,
+    refreshes_idle: bool,
+}
+
+impl InFlightGuard {
+    fn new(state: Arc<AppState>, refreshes_idle: bool) -> Self {
+        state.in_flight.fetch_add(1, Ordering::SeqCst);
+        if refreshes_idle {
+            state.touch_activity();
+        }
+        Self {
+            state,
+            refreshes_idle,
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.state.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if self.refreshes_idle {
+            self.state.touch_activity();
+        }
+    }
+}
+
+impl AppState {
+    fn now_epoch() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    fn touch_activity(&self) {
+        self.last_activity_epoch
+            .store(Self::now_epoch(), Ordering::Relaxed);
+    }
+
+    fn idle_secs(&self) -> u64 {
+        let last = self.last_activity_epoch.load(Ordering::Relaxed);
+        Self::now_epoch().saturating_sub(last)
+    }
+
+    async fn probe_upstream(&self) -> Probe {
+        let base = self.target_url.read().await.clone();
+        let url = format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            self.health_path.trim_start_matches('/')
+        );
+
+        match self.health_client.get(&url).send().await {
+            Ok(resp) if resp.status().as_u16() < 500 => Probe::Healthy,
+            Ok(_) => Probe::ServiceStarting,
+            Err(error) => classify_probe_error(&error),
+        }
+    }
+
+    fn lock_progress(&self) -> MutexGuard<'_, ColdStartProgress> {
+        self.ux
+            .progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn progress_snapshot(&self) -> ColdStartProgress {
+        *self.lock_progress()
+    }
+
+    fn begin_cold_start(&self) {
+        *self.lock_progress() = ColdStartProgress {
+            phase: ColdStartPhase::CheckingVm,
+            began: Some(Instant::now()),
+        };
+    }
+
+    fn advance_phase(&self, phase: ColdStartPhase) {
+        let mut progress = self.lock_progress();
+        if phase > progress.phase {
+            progress.phase = phase;
+        }
+    }
+
+    fn finish_cold_start(&self, succeeded: bool) {
+        self.lock_progress().phase = if succeeded {
+            ColdStartPhase::Ready
+        } else {
+            ColdStartPhase::Failed
+        };
+    }
+
+    async fn lifecycle_label(&self) -> LifecycleLabel {
+        match &*self.lifecycle.lock().await {
+            LifecycleState::Running => LifecycleLabel::Running,
+            LifecycleState::Starting(_) => LifecycleLabel::Starting,
+            LifecycleState::Stopping => LifecycleLabel::Stopping,
+            LifecycleState::Uncertain => LifecycleLabel::Uncertain,
+            LifecycleState::Stopped => LifecycleLabel::Stopped,
+        }
+    }
+
+    async fn mark_uncertain_if_running(&self) {
+        let mut lifecycle = self.lifecycle.lock().await;
+        if matches!(&*lifecycle, LifecycleState::Running) {
+            *lifecycle = LifecycleState::Uncertain;
+        }
+    }
+
+    async fn ensure_awake(self: &Arc<Self>) -> Result<(), String> {
+        enum StartupAction {
+            WaitForStop,
+            WaitForStart(watch::Receiver<Option<Result<(), String>>>),
+            Start(
+                watch::Sender<Option<Result<(), String>>>,
+                watch::Receiver<Option<Result<(), String>>>,
+            ),
+        }
+
+        loop {
+            let notified = self.ready_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let startup_action = {
+                let mut lifecycle = self.lifecycle.lock().await;
+                match &*lifecycle {
+                    LifecycleState::Running => return Ok(()),
+                    LifecycleState::Starting(result) => StartupAction::WaitForStart(result.clone()),
+                    LifecycleState::Stopping => StartupAction::WaitForStop,
+                    LifecycleState::Uncertain => {
+                        return Err("VM state is uncertain; refusing request".to_owned());
+                    }
+                    LifecycleState::Stopped => {
+                        let (sender, receiver) = watch::channel(None);
+                        *lifecycle = LifecycleState::Starting(receiver.clone());
+                        StartupAction::Start(sender, receiver)
+                    }
+                }
+            };
+
+            match startup_action {
+                StartupAction::WaitForStop => notified.await,
+                StartupAction::WaitForStart(result) => {
+                    return self.wait_for_start_result(result).await;
+                }
+                StartupAction::Start(sender, result) => {
+                    self.begin_cold_start();
+                    let state = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let boot_result = match tokio::time::timeout(
+                            state.cold_start_timeout,
+                            state.perform_cold_start(),
+                        )
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err("Cold start timed out".to_owned()),
+                        };
+                        state.finish_cold_start(boot_result.is_ok());
+                        {
+                            let mut lifecycle = state.lifecycle.lock().await;
+                            *lifecycle = if boot_result.is_ok() {
+                                LifecycleState::Running
+                            } else {
+                                LifecycleState::Uncertain
+                            };
+                        }
+                        sender.send_replace(Some(boot_result));
+                        state.ready_notify.notify_waiters();
+                    });
+                    return self.wait_for_start_result(result).await;
+                }
+            }
+        }
+    }
+
+    async fn wait_for_start_result(
+        &self,
+        mut receiver: watch::Receiver<Option<Result<(), String>>>,
+    ) -> Result<(), String> {
+        loop {
+            if let Some(result) = receiver.borrow_and_update().as_ref().cloned() {
+                return result;
+            }
+
+            if receiver.changed().await.is_err() {
+                let recovered = {
+                    let mut lifecycle = self.lifecycle.lock().await;
+                    if matches!(
+                        &*lifecycle,
+                        LifecycleState::Starting(active) if active.same_channel(&receiver)
+                    ) {
+                        *lifecycle = LifecycleState::Uncertain;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if recovered {
+                    self.ready_notify.notify_waiters();
+                }
+                return Err("Cold-start task ended before publishing its result".to_owned());
+            }
+        }
+    }
+
+    async fn perform_cold_start(&self) -> Result<(), String> {
+        let started = Instant::now();
+        info!(
+            provider = self.provider.name(),
+            "Cold start triggered — checking VM state"
+        );
+
+        let status = self
+            .provider
+            .get_status()
+            .await
+            .map_err(|e| format!("Failed to query VM status: {e}"))?;
+
+        match status {
+            VmState::Running => {}
+            VmState::Starting => self.advance_phase(ColdStartPhase::PoweringOn),
+            VmState::Stopped | VmState::StoppedAllocated => {
+                self.advance_phase(ColdStartPhase::PoweringOn);
+                self.provider
+                    .start_vm()
+                    .await
+                    .map_err(|e| format!("Failed to start VM: {e}"))?;
+            }
+            VmState::Stopping => return Err("VM is stopping; refusing to start".to_owned()),
+            VmState::Unknown => return Err("VM state is unknown; refusing to start".to_owned()),
+        }
+
+        while started.elapsed() < self.cold_start_timeout {
+            match self.probe_upstream().await {
+                Probe::Healthy => {
+                    info!(
+                        elapsed_secs = started.elapsed().as_secs_f32(),
+                        "VM and wrapped service are healthy and ready"
+                    );
+                    self.touch_activity();
+                    return Ok(());
+                }
+                Probe::ServiceStarting => self.advance_phase(ColdStartPhase::ModelLoading),
+                Probe::VmUnreachable => self.advance_phase(ColdStartPhase::VmBooting),
+            }
+            tokio::time::sleep(self.ux.poll_interval).await;
+        }
+
+        Err(format!(
+            "Cold start timed out after {}s waiting for upstream health",
+            self.cold_start_timeout.as_secs()
+        ))
+    }
+
+    async fn wait_for_vm_stopped(&self, started: Instant) -> Result<(), VmState> {
+        let mut last_state = VmState::Unknown;
+        loop {
+            let remaining = self.cold_start_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(last_state);
+            }
+
+            match tokio::time::timeout(remaining, self.provider.get_status()).await {
+                Ok(Ok(VmState::Stopped)) => return Ok(()),
+                Ok(Ok(state)) => last_state = state,
+                Ok(Err(error)) => {
+                    warn!(error = %error, "Failed to query VM state while waiting for stop");
+                    last_state = VmState::Unknown;
+                }
+                Err(_) => return Err(VmState::Unknown),
+            }
+
+            let remaining = self.cold_start_timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(last_state);
+            }
+            tokio::time::sleep(Duration::from_secs(1).min(remaining)).await;
+        }
+    }
+}
+
+
+fn lifecycle_for_initial_status(status: &Result<VmState, CloudError>) -> LifecycleState {
+    match status {
+        Ok(VmState::Running) => LifecycleState::Running,
+        Ok(VmState::Stopped | VmState::StoppedAllocated) => LifecycleState::Stopped,
+        _ => LifecycleState::Uncertain,
+    }
+}
+
+fn validate_proxy_listener(
+    listen: SocketAddr,
+    proxy_token: Option<&str>,
+) -> Result<(), &'static str> {
+    if listen.ip().is_loopback() || matches!(proxy_token, Some(token) if !token.is_empty()) {
+        Ok(())
+    } else {
+        Err("A proxy token is required for non-loopback listeners")
+    }
+}
+
+pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(message) = validate_proxy_listener(cfg.listen, cfg.proxy_token.as_deref()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
+    }
+
+    let initial_status = cfg.provider.get_status().await;
+    let initial_vm_state = initial_status
+        .as_ref()
+        .map(|state| *state)
+        .unwrap_or(VmState::Unknown);
+    let initial_lifecycle = lifecycle_for_initial_status(&initial_status);
+
+    info!(
+        provider = cfg.provider.name(),
+        ?initial_vm_state,
+        target = %cfg.target_url,
+        idle_timeout_secs = cfg.idle_timeout_secs,
+        "Starting serverlessify wake-proxy"
+    );
+
+    let upstream_auth = cfg
+        .upstream_bearer
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            HeaderValue::from_str(&format!("Bearer {token}")).map(|mut value| {
+                value.set_sensitive(true);
+                value
+            })
+        })
+        .transpose()
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "The upstream bearer token is not a valid header value",
+            )
+        })?;
+    let ux = ColdStartUx {
+        upstream_auth,
+        status_interval: Duration::from_secs(cfg.status_interval_secs.max(1)),
+        wake_on_completions_only: cfg.wake_on_completions_only,
+        ..ColdStartUx::default()
+    };
+
+    let state = Arc::new(AppState {
+        provider: cfg.provider,
+        target_url: RwLock::new(cfg.target_url),
+        health_path: cfg.health_path,
+        idle_timeout: Duration::from_secs(cfg.idle_timeout_secs),
+        cold_start_timeout: Duration::from_secs(cfg.cold_start_timeout_secs),
+        admin_token: cfg.admin_token,
+        proxy_token: cfg.proxy_token.filter(|token| !token.is_empty()),
+        http_client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
+            .build()?,
+        health_client: reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+            .build()?,
+        in_flight: AtomicUsize::new(0),
+        last_activity_epoch: AtomicU64::new(AppState::now_epoch()),
+        lifecycle: Mutex::new(initial_lifecycle),
+        ready_notify: Notify::new(),
+        ux,
+    });
+
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_secs(15));
+
+    let app = Router::new()
+        .route("/_serverlessify/register", post(handle_register))
+        .route("/_serverlessify/status", get(handle_status))
+        .fallback(any(handle_proxy))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
+    info!(addr = %cfg.listen, "Proxy listening for incoming traffic");
+    axum::serve(listener, app).await?;
+
+    Ok(())
+}
+
+fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
+    enum IdleAction {
+        None,
+        Stop,
+        Reconcile,
+    }
+
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(poll_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+
+            let action = {
+                let mut lifecycle = state.lifecycle.lock().await;
+                match &*lifecycle {
+                    LifecycleState::Uncertain => IdleAction::Reconcile,
+                    LifecycleState::Running
+                        if state.in_flight.load(Ordering::SeqCst) == 0
+                            && state.idle_secs() >= state.idle_timeout.as_secs() =>
+                    {
+                        *lifecycle = LifecycleState::Stopping;
+                        IdleAction::Stop
+                    }
+                    _ => IdleAction::None,
+                }
+            };
+
+            match action {
+                IdleAction::None => continue,
+                IdleAction::Reconcile => {
+                    let status =
+                        tokio::time::timeout(state.cold_start_timeout, state.provider.get_status())
+                            .await;
+                    let next_lifecycle = match status {
+                        Ok(Ok(VmState::Running)) => LifecycleState::Running,
+                        Ok(Ok(VmState::Stopped)) => LifecycleState::Stopped,
+                        _ => LifecycleState::Uncertain,
+                    };
+                    let reconciled = {
+                        let mut lifecycle = state.lifecycle.lock().await;
+                        if matches!(&*lifecycle, LifecycleState::Uncertain) {
+                            *lifecycle = next_lifecycle;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if reconciled {
+                        state.ready_notify.notify_waiters();
+                    }
+                }
+                IdleAction::Stop => {
+                    info!(
+                        idle_secs = state.idle_secs(),
+                        "Idle timeout reached with 0 active requests — shutting down VM"
+                    );
+                    let stop_started = Instant::now();
+                    let stop_result =
+                        tokio::time::timeout(state.cold_start_timeout, state.provider.stop_vm())
+                            .await;
+                    let (next_lifecycle, stop_error) = match stop_result {
+                        Ok(Ok(())) => match state.wait_for_vm_stopped(stop_started).await {
+                            Ok(()) => (LifecycleState::Stopped, None),
+                            Err(last_state) => {
+                                let next = match last_state {
+                                    VmState::Running => LifecycleState::Running,
+                                    VmState::Stopped => LifecycleState::Stopped,
+                                    _ => LifecycleState::Uncertain,
+                                };
+                                (
+                                    next,
+                                    Some(format!(
+                                        "Accepted VM stop was not confirmed; last provider state: {last_state:?}"
+                                    )),
+                                )
+                            }
+                        },
+                        Ok(Err(error)) => (
+                            LifecycleState::Uncertain,
+                            Some(format!("Failed to stop VM: {error}")),
+                        ),
+                        Err(_) => (
+                            LifecycleState::Uncertain,
+                            Some("Timed out while requesting VM shutdown".to_owned()),
+                        ),
+                    };
+                    {
+                        let mut lifecycle = state.lifecycle.lock().await;
+                        *lifecycle = next_lifecycle;
+                    }
+                    state.ready_notify.notify_waiters();
+                    if let Some(err) = stop_error {
+                        error!(error = %err, "Idle-stop operation failed");
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn registration_target_allowed(
+    target_url: &str,
+    current_url: &str,
+    provider_ip: Option<IpAddr>,
+) -> Option<bool> {
+    let Ok(target) = reqwest::Url::parse(target_url) else {
+        return Some(false);
+    };
+    let Ok(current) = reqwest::Url::parse(current_url) else {
+        return Some(false);
+    };
+    let Some(target_ip) = target
+        .host_str()
+        .and_then(|host| host.parse::<IpAddr>().ok())
+    else {
+        return Some(false);
+    };
+    let expected_ip = provider_ip.or_else(|| {
+        current
+            .host_str()
+            .and_then(|host| host.parse::<IpAddr>().ok())
+            .filter(|ip| ip.is_loopback())
+    });
+    let Some(expected_ip) = expected_ip else {
+        return None;
+    };
+
+    Some(
+        target.scheme() == "http"
+            && target.username().is_empty()
+            && target.password().is_none()
+            && target.path() == "/"
+            && target.query().is_none()
+            && target.fragment().is_none()
+            && target.port_or_known_default() == current.port_or_known_default()
+            && target_ip == expected_ip,
+    )
+}
+
+async fn handle_register(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<RegisterPayload>,
+) -> impl IntoResponse {
+    let Some(expected) = state
+        .admin_token
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    else {
+        return (StatusCode::FORBIDDEN, "Registration is disabled").into_response();
+    };
+    let provided = headers
+        .get("x-serverlessify-token")
+        .and_then(|value| value.to_str().ok());
+    if provided != Some(expected) {
+        return (StatusCode::UNAUTHORIZED, "Invalid authorization").into_response();
+    }
+
+    let current_url = state.target_url.read().await.clone();
+    let provider_ip = match state.provider.get_public_ip().await {
+        Ok(ip) => ip,
+        Err(error) => {
+            warn!(error = %error, "Could not verify registration target");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not verify registration target",
+            )
+                .into_response();
+        }
+    };
+    match registration_target_allowed(&payload.target_url, &current_url, provider_ip) {
+        Some(true) => {}
+        Some(false) => {
+            return (StatusCode::BAD_REQUEST, "Invalid registration target").into_response();
+        }
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not verify registration target",
+            )
+                .into_response();
+        }
+    }
+
+    {
+        let mut target = state.target_url.write().await;
+        *target = payload.target_url.clone();
+    }
+
+    info!(target_url = %payload.target_url, "Registered wrapped VM workload");
+
+    (
+        StatusCode::OK,
+        Json(RegisterResponse {
+            status: "registered",
+            target_url: payload.target_url,
+        }),
+    )
+        .into_response()
+}
+
+const MAX_COMPLETION_BODY_BYTES: usize = 64 * 1024 * 1024;
+const STATUS_CHANNEL_DEPTH: usize = 32;
+
+fn proxy_token_ok(state: &AppState, headers: &HeaderMap) -> bool {
+    match state.proxy_token.as_deref() {
+        None => true,
+        Some(expected) => {
+            headers
+                .get("x-serverlessify-proxy-token")
+                .and_then(|value| value.to_str().ok())
+                == Some(expected)
+        }
+    }
+}
+
+async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if !proxy_token_ok(&state, &headers) {
+        return (StatusCode::UNAUTHORIZED, "Invalid authorization").into_response();
+    }
+
+    let lifecycle = state.lifecycle_label().await;
+    let progress = state.progress_snapshot();
+    let starting = lifecycle == LifecycleLabel::Starting;
+    let cold_start = progress.began.filter(|_| starting);
+    Json(serde_json::json!({
+        "lifecycle": lifecycle.as_str(),
+        "phase": starting.then(|| progress.phase.as_str()),
+        "cold_start_elapsed_secs": cold_start.map(|began| began.elapsed().as_secs()),
+        "in_flight": state.in_flight.load(Ordering::SeqCst),
+        "idle_secs": state.idle_secs(),
+    }))
+    .into_response()
+}
+
+enum UpstreamBody {
+    Stream(Body),
+    Buffered(Bytes),
+}
+
+impl AppState {
+    fn upstream_headers(
+        &self,
+        parts: &Parts,
+        buffered: bool,
+        identity_encoding: bool,
+    ) -> HeaderMap {
+        let mut headers = parts.headers.clone();
+        headers.remove(header::HOST);
+        headers.remove("x-serverlessify-proxy-token");
+        headers.remove("x-serverlessify-token");
+        if buffered {
+            headers.remove(header::CONTENT_LENGTH);
+            headers.remove(header::TRANSFER_ENCODING);
+        }
+        if identity_encoding {
+            headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+        }
+        if let Some(auth) = &self.ux.upstream_auth {
+            headers.insert(header::AUTHORIZATION, auth.clone());
+        }
+        headers
+    }
+
+    async fn send_upstream(
+        &self,
+        parts: &Parts,
+        body: UpstreamBody,
+        identity_encoding: bool,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let base_url = self.target_url.read().await.clone();
+        let path_and_query = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/");
+        let url = format!("{}{}", base_url.trim_end_matches('/'), path_and_query);
+        let buffered = matches!(body, UpstreamBody::Buffered(_));
+        let request = self
+            .http_client
+            .request(parts.method.clone(), url)
+            .headers(self.upstream_headers(parts, buffered, identity_encoding));
+        match body {
+            UpstreamBody::Stream(body) => {
+                request.body(reqwest::Body::wrap_stream(body.into_data_stream()))
+            }
+            UpstreamBody::Buffered(bytes) => request.body(bytes),
+        }
+        .send()
+        .await
+    }
+}
+
+fn unavailable(err: &str) -> Response {
+    error!(error = %err, "Request unavailable");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Service temporarily unavailable",
+    )
+        .into_response()
+}
+
+async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    if !proxy_token_ok(&state, req.headers()) {
+        return (StatusCode::UNAUTHORIZED, "Invalid authorization").into_response();
+    }
+
+    let completion = sse::is_completion_call(req.method(), req.uri().path());
+    let completions_only = state.ux.wake_on_completions_only;
+    let guard = InFlightGuard::new(Arc::clone(&state), completion || !completions_only);
+    let (parts, body) = req.into_parts();
+
+    if !completion {
+        if completions_only {
+            if state.lifecycle_label().await != LifecycleLabel::Running {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "The VM is off. A chat completion request starts it.",
+                )
+                    .into_response();
+            }
+        } else if let Err(err) = state.ensure_awake().await {
+            return unavailable(&err);
+        }
+        return forward_upstream(state, guard, parts, UpstreamBody::Stream(body)).await;
+    }
+
+    let body = match to_bytes(body, MAX_COMPLETION_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(err) => {
+            warn!(error = %err, "Could not read completion request body");
+            return (StatusCode::BAD_REQUEST, "Could not read request body").into_response();
+        }
+    };
+
+    if let Some(streaming) = sse::parse_streaming_completion(&body) {
+        if state.lifecycle_label().await != LifecycleLabel::Running {
+            return stream_cold_start(state, guard, parts, body, streaming.model);
+        }
+    }
+
+    match state.ensure_awake().await {
+        Ok(()) => forward_upstream(state, guard, parts, UpstreamBody::Buffered(body)).await,
+        Err(err) => unavailable(&err),
+    }
+}
+
+async fn forward_upstream(
+    state: Arc<AppState>,
+    guard: InFlightGuard,
+    parts: Parts,
+    body: UpstreamBody,
+) -> Response {
+    let upstream_resp = match state.send_upstream(&parts, body, false).await {
+        Ok(resp) => resp,
+        Err(err) => {
+            warn!(error = %err, "Upstream request failed");
+            state.mark_uncertain_if_running().await;
+            return (StatusCode::BAD_GATEWAY, "Upstream request failed").into_response();
+        }
+    };
+
+    let mut resp_builder = Response::builder().status(upstream_resp.status());
+    for (key, value) in upstream_resp.headers() {
+        resp_builder = resp_builder.header(key, value);
+    }
+
+    let stream = upstream_resp.bytes_stream().inspect(move |_| {
+        let _ = &guard;
+    });
+    resp_builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Answers a streaming completion at once with `200 text/event-stream`, narrates the cold start as
+/// reasoning deltas so the client's watchdogs keep seeing events, then replays the request upstream.
+fn stream_cold_start(
+    state: Arc<AppState>,
+    guard: InFlightGuard,
+    parts: Parts,
+    body: Bytes,
+    model: String,
+) -> Response {
+    let (tx, rx) = mpsc::channel(STATUS_CHANNEL_DEPTH);
+    tokio::spawn(async move {
+        let _guard = guard;
+        relay_after_cold_start(&state, &parts, body, &model, tx).await;
+    });
+
+    let events = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|chunk| (Ok::<Bytes, std::convert::Infallible>(chunk), rx))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no")
+        .body(Body::from_stream(events))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn relay_after_cold_start(
+    state: &Arc<AppState>,
+    parts: &Parts,
+    body: Bytes,
+    model: &str,
+    tx: mpsc::Sender<Bytes>,
+) {
+    let id = sse::new_stream_id();
+    let requested_at = Instant::now();
+    let mut tracker = StatusTracker::new();
+    let mut seq = 0_u64;
+    let mut ticker = tokio::time::interval(state.ux.status_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let wake = state.ensure_awake();
+    tokio::pin!(wake);
+    let woke = loop {
+        tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            result = &mut wake => break result,
+            _ = ticker.tick() => {
+                let progress = state.progress_snapshot();
+                let lifecycle = state.lifecycle_label().await;
+                let elapsed = progress.began.unwrap_or(requested_at).elapsed();
+                let text = tracker.next_text(lifecycle, progress.phase, elapsed);
+                if tx.send(sse::status_chunk(&id, model, seq, &text)).await.is_err() {
+                    return;
+                }
+                seq += 1;
+            }
+        }
+    };
+
+    if let Err(err) = woke {
+        error!(error = %err, "Request unavailable");
+        let _ = tx
+            .send(sse::error_events(&sse::public_cold_start_error(&err)))
+            .await;
+        return;
+    }
+
+    let elapsed = state
+        .progress_snapshot()
+        .began
+        .unwrap_or(requested_at)
+        .elapsed();
+    let ready = format!(
+        "{}\n\n",
+        tracker.next_text(LifecycleLabel::Running, ColdStartPhase::Ready, elapsed)
+    );
+    if tx
+        .send(sse::status_chunk(&id, model, seq, &ready))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let upstream = match state
+        .send_upstream(parts, UpstreamBody::Buffered(body), true)
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            warn!(error = %err, "Upstream request failed after cold start");
+            state.mark_uncertain_if_running().await;
+            let _ = tx.send(sse::error_events("upstream request failed")).await;
+            return;
+        }
+    };
+    let status = upstream.status();
+    if !status.is_success() {
+        let text = upstream.text().await.unwrap_or_default();
+        let message = sse::upstream_error_message(status.as_u16(), &text);
+        let _ = tx.send(sse::error_events(&message)).await;
+        return;
+    }
+
+    let mut chunks = upstream.bytes_stream();
+    loop {
+        tokio::select! {
+            biased;
+            _ = tx.closed() => return,
+            next = chunks.next() => match next {
+                Some(Ok(chunk)) => {
+                    if tx.send(chunk).await.is_err() {
+                        return;
+                    }
+                }
+                Some(Err(err)) => {
+                    warn!(error = %err, "Upstream stream failed");
+                    let _ = tx.send(sse::error_events("upstream stream interrupted")).await;
+                    return;
+                }
+                None => return,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod ux_tests;

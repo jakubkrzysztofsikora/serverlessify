@@ -1,0 +1,138 @@
+#cloud-config
+ssh_authorized_keys:
+  - '@@SSH_PUBKEY@@'
+write_files:
+  - path: /etc/qwen4/vllm.env
+    permissions: "0600"
+    owner: root:root
+    content: |
+      VLLM_API_KEY=@@VLLM_API_KEY@@
+      VLLM_USE_RUST_FRONTEND=1
+      TRITON_CACHE_DIR=/root/.cache/triton
+  - path: /etc/qwen4/ts.key
+    permissions: "0600"
+    owner: root:root
+    content: "@@TS_AUTHKEY@@"
+  - path: /usr/local/bin/qwen4-tailscale-join
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      install -m0755 -d /usr/share/keyrings
+      curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.noarmor.gpg -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+      curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/noble.tailscale-keyring.list -o /etc/apt/sources.list.d/tailscale.list
+      apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/tailscale.list -o Dir::Etc::sourceparts=/dev/null -o APT::Get::List-Cleanup=0
+      DEBIAN_FRONTEND=noninteractive apt-get install -y tailscale
+      systemctl enable --now tailscaled
+      tailscale up --auth-key="file:/etc/qwen4/ts.key" --hostname=qwen4-35b-gpu --accept-dns=false
+      shred -u /etc/qwen4/ts.key
+  - path: /usr/local/bin/qwen4-vllm-run
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      set -euo pipefail
+      mkdir -p /opt/cache
+      docker rm -f qwen4-vllm >/dev/null 2>&1 || true
+      exec docker run --rm --name qwen4-vllm --gpus all --ipc=host \
+        -p 8000:8000 \
+        -v /opt/cache:/root/.cache \
+        --env-file /etc/qwen4/vllm.env \
+        vllm/vllm-openai:qwen4 Qwen/Qwen4-35B-A3B-FP8 \
+        --served-model-name qwen4-35b \
+        --host 0.0.0.0 --port 8000 \
+        --trust-remote-code \
+        --enable-prefix-caching \
+        --tensor-parallel-size 1 \
+        --max-model-len auto \
+        --disable-flashinfer-autotune \
+        --kv-cache-dtype nvfp4 \
+        --attention-config.indexer_kv_dtype fp8 \
+        --enable-auto-tool-choice \
+        --tool-call-parser qwen4 \
+        --reasoning-parser qwen4 \
+        --speculative-config '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
+  - path: /etc/systemd/system/qwen4-vllm.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Qwen4-35B-A3B vLLM server
+      After=docker.service network-online.target
+      Wants=network-online.target
+      Requires=docker.service
+
+      [Service]
+      Type=simple
+      ExecStart=/usr/local/bin/qwen4-vllm-run
+      Restart=always
+      RestartSec=10
+      TimeoutStopSec=60
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /usr/local/bin/qwen4-failsafe
+    permissions: "0755"
+    content: |
+      #!/bin/bash
+      # Failsafe poweroff for when the serverlessify proxy host is gone and nobody stops this VM.
+      # Active = open client connection on :8000, in-flight vLLM requests, a changed request counter,
+      # or GPU utilisation above 5 percent. Uptime alone is never a reason to power off.
+      IDLE_MAX=${IDLE_MAX_SECS:-3600}
+      BOOT_MAX=${BOOT_MAX_SECS:-2700}
+      STATE=/run/qwen4-failsafe
+      mkdir -p "$STATE"
+      now=$(date +%s)
+      up=$(cut -d. -f1 /proc/uptime)
+      if ! curl -fsS -m 5 -o /dev/null http://127.0.0.1:8000/health 2>/dev/null; then
+        if [ "$up" -ge "$BOOT_MAX" ]; then
+          logger -t qwen4-failsafe "vLLM not healthy after ${up}s uptime; powering off"
+          systemctl poweroff
+        fi
+        exit 0
+      fi
+      metrics=$(curl -fsS -m 5 http://127.0.0.1:8000/metrics 2>/dev/null || true)
+      num() { awk -v k="$1" 'index($1, k) == 1 {s += $NF} END {printf "%d", s + 0}' <<<"$metrics"; }
+      running=$(num 'vllm:num_requests_running')
+      waiting=$(num 'vllm:num_requests_waiting')
+      total=$(num 'vllm:request_success_total')
+      conns=$(ss -Htn state established '( sport = :8000 )' 2>/dev/null | wc -l)
+      gpu=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+      prev=$(cat "$STATE/total" 2>/dev/null || echo "")
+      if [ ! -f "$STATE/last_active" ] || [ "$conns" -gt 0 ] || [ "$running" != 0 ] || [ "$waiting" != 0 ] \
+         || [ "$total" != "$prev" ] || [ "${gpu:-0}" -gt 5 ]; then
+        echo "$total" > "$STATE/total"
+        echo "$now" > "$STATE/last_active"
+      fi
+      idle=$((now - $(cat "$STATE/last_active")))
+      if [ "$idle" -ge "$IDLE_MAX" ]; then
+        logger -t qwen4-failsafe "idle ${idle}s >= ${IDLE_MAX}s; powering off"
+        systemctl poweroff
+      fi
+  - path: /etc/systemd/system/qwen4-failsafe.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Qwen4 failsafe idle poweroff check
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/bin/qwen4-failsafe
+  - path: /etc/systemd/system/qwen4-failsafe.timer
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Run the Qwen4 failsafe check every 2 minutes
+
+      [Timer]
+      OnBootSec=3min
+      OnUnitActiveSec=2min
+      AccuracySec=15s
+
+      [Install]
+      WantedBy=timers.target
+runcmd:
+  - [mkdir, -p, /opt/cache]
+  - [/usr/local/bin/qwen4-tailscale-join]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, qwen4-vllm.service]
+  - [systemctl, enable, --now, qwen4-failsafe.timer]
+final_message: "qwen4 vllm staged: weights download and model load run in qwen4-vllm.service"

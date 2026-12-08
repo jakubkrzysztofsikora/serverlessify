@@ -1,0 +1,288 @@
+mod cloud;
+mod proxy;
+mod wrapper;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tracing_subscriber::EnvFilter;
+
+use crate::cloud::azure::{AzureConfig, AzureProvider};
+use crate::cloud::scaleway::{ScalewayConfig, ScalewayProvider};
+use crate::cloud::CloudProvider;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "serverlessify",
+    version,
+    about = "Lightweight scale-to-zero wrapper & wake-proxy for Azure and Scaleway VMs"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(ValueEnum, Clone, Debug)]
+enum ProviderKind {
+    Azure,
+    Scaleway,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Wrap a service/API/LLM on a VM, auto-detect cloud metadata, and supervise the process
+    Wrap {
+        /// Local port your wrapped service listens on
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
+
+        /// Optional proxy registration endpoint (e.g., http://proxy:8080/_serverlessify/register)
+        #[arg(long, env = "SERVERLESSIFY_PROXY_REGISTER_URL")]
+        proxy_register_url: Option<String>,
+
+        /// Optional shared secret for authenticating with the proxy registration endpoint
+        #[arg(long, env = "SERVERLESSIFY_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: Option<String>,
+
+        /// Restart delay in seconds if the wrapped process exits unexpectedly
+        #[arg(long, default_value_t = 3)]
+        restart_delay_secs: u64,
+
+        /// The command and arguments to run (after `--`)
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+
+    /// Run the always-on scale-to-zero wake proxy
+    Proxy {
+        /// Address to bind the proxy server
+        #[arg(long, default_value = "127.0.0.1:8080", env = "SERVERLESSIFY_LISTEN")]
+        listen: SocketAddr,
+
+        /// Target VM cloud provider
+        #[arg(long, value_enum, env = "SERVERLESSIFY_PROVIDER")]
+        provider: ProviderKind,
+
+        /// Upstream URL of the wrapped service on the VM (e.g., http://20.1.2.3:8000)
+        #[arg(long, env = "SERVERLESSIFY_TARGET_URL")]
+        target_url: String,
+
+        /// Health check path polled during cold start (e.g., /health or /)
+        #[arg(long, default_value = "/", env = "SERVERLESSIFY_HEALTH_PATH")]
+        health_path: String,
+
+        /// Seconds of inactivity before shutting down / deallocating the VM
+        #[arg(long, default_value_t = 600, env = "SERVERLESSIFY_IDLE_TIMEOUT_SECS")]
+        idle_timeout_secs: u64,
+
+        /// Maximum seconds to wait for cold-start readiness or provider-confirmed shutdown
+        #[arg(
+            long,
+            default_value_t = 180,
+            env = "SERVERLESSIFY_COLD_START_TIMEOUT_SECS"
+        )]
+        cold_start_timeout_secs: u64,
+
+        /// Optional shared secret required for dynamic VM registration
+        #[arg(long, env = "SERVERLESSIFY_ADMIN_TOKEN", hide_env_values = true)]
+        admin_token: Option<String>,
+        /// Token required for proxy requests on non-loopback listeners
+        #[arg(long, env = "SERVERLESSIFY_PROXY_TOKEN", hide_env_values = true)]
+        proxy_token: Option<String>,
+
+        /// Bearer token the proxy sends upstream in place of the client's Authorization header
+        #[arg(long, env = "SERVERLESSIFY_UPSTREAM_BEARER", hide_env_values = true)]
+        upstream_bearer: Option<String>,
+
+        /// Seconds between cold-start status chunks sent to streaming chat clients
+        #[arg(long, default_value_t = 10, env = "SERVERLESSIFY_STATUS_INTERVAL_SECS")]
+        status_interval_secs: u64,
+
+        /// Only POST chat/text completions start a stopped VM; other requests get 503 until it runs
+        #[arg(long, env = "SERVERLESSIFY_WAKE_ON_COMPLETIONS_ONLY")]
+        wake_on_completions_only: bool,
+
+        // --- Azure Settings ---
+        #[arg(long, env = "AZURE_TENANT_ID")]
+        azure_tenant_id: Option<String>,
+        #[arg(long, env = "AZURE_CLIENT_ID")]
+        azure_client_id: Option<String>,
+        #[arg(long, env = "AZURE_CLIENT_SECRET", hide_env_values = true)]
+        azure_client_secret: Option<String>,
+        #[arg(long, env = "AZURE_SUBSCRIPTION_ID")]
+        azure_subscription_id: Option<String>,
+        #[arg(long, env = "AZURE_RESOURCE_GROUP")]
+        azure_resource_group: Option<String>,
+        #[arg(long, env = "AZURE_VM_NAME")]
+        azure_vm_name: Option<String>,
+
+        // --- Scaleway Settings ---
+        #[arg(long, env = "SCW_SECRET_KEY", hide_env_values = true)]
+        scw_secret_key: Option<String>,
+        #[arg(long, env = "SCW_ZONE")]
+        scw_zone: Option<String>,
+        #[arg(long, env = "SCW_SERVER_ID")]
+        scw_server_id: Option<String>,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Wrap {
+            port,
+            proxy_register_url,
+            admin_token,
+            restart_delay_secs,
+            cmd,
+        } => {
+            wrapper::run_wrapper(wrapper::WrapperConfig {
+                port,
+                proxy_register_url,
+                admin_token,
+                restart_delay_secs,
+                cmd,
+            })
+            .await?;
+        }
+        Commands::Proxy {
+            listen,
+            provider,
+            target_url,
+            health_path,
+            idle_timeout_secs,
+            cold_start_timeout_secs,
+            admin_token,
+            proxy_token,
+            upstream_bearer,
+            status_interval_secs,
+            wake_on_completions_only,
+            azure_tenant_id,
+            azure_client_id,
+            azure_client_secret,
+            azure_subscription_id,
+            azure_resource_group,
+            azure_vm_name,
+            scw_secret_key,
+            scw_zone,
+            scw_server_id,
+        } => {
+            let cloud_provider: Arc<dyn CloudProvider> = match provider {
+                ProviderKind::Azure => {
+                    let cfg = AzureConfig {
+                        tenant_id: azure_tenant_id.expect("AZURE_TENANT_ID is required"),
+                        client_id: azure_client_id.expect("AZURE_CLIENT_ID is required"),
+                        client_secret: azure_client_secret
+                            .expect("AZURE_CLIENT_SECRET is required"),
+                        subscription_id: azure_subscription_id
+                            .expect("AZURE_SUBSCRIPTION_ID is required"),
+                        resource_group: azure_resource_group
+                            .expect("AZURE_RESOURCE_GROUP is required"),
+                        vm_name: azure_vm_name.expect("AZURE_VM_NAME is required"),
+                    };
+                    Arc::new(AzureProvider::new(cfg))
+                }
+                ProviderKind::Scaleway => {
+                    let cfg = ScalewayConfig {
+                        secret_key: scw_secret_key.expect("SCW_SECRET_KEY is required"),
+                        zone: scw_zone.expect("SCW_ZONE is required"),
+                        server_id: scw_server_id.expect("SCW_SERVER_ID is required"),
+                    };
+                    Arc::new(ScalewayProvider::new(cfg))
+                }
+            };
+
+            proxy::run_proxy(proxy::ProxyConfig {
+                listen,
+                target_url,
+                health_path,
+                idle_timeout_secs,
+                cold_start_timeout_secs,
+                admin_token,
+                proxy_token,
+                upstream_bearer,
+                status_interval_secs,
+                wake_on_completions_only,
+                provider: cloud_provider,
+            })
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn proxy_default_bind_is_loopback() {
+        let cli = Cli::try_parse_from([
+            "serverlessify",
+            "proxy",
+            "--provider",
+            "azure",
+            "--target-url",
+            "http://127.0.0.1:8000",
+        ])
+        .unwrap();
+
+        let Commands::Proxy { listen, .. } = cli.command else {
+            panic!("expected proxy command");
+        };
+
+        assert_eq!(listen, "127.0.0.1:8080".parse().unwrap());
+    }
+
+    #[test]
+    fn help_redacts_authentication_secrets_from_environment() {
+        use clap::CommandFactory;
+
+        let variables = [
+            "SERVERLESSIFY_ADMIN_TOKEN",
+            "SERVERLESSIFY_PROXY_TOKEN",
+            "AZURE_CLIENT_SECRET",
+            "SCW_SECRET_KEY",
+        ];
+        let previous = variables
+            .iter()
+            .map(|name| (name, std::env::var_os(name)))
+            .collect::<Vec<_>>();
+        for name in variables {
+            std::env::set_var(name, "help-secret-sentinel");
+        }
+
+        let mut command = Cli::command();
+        let mut help = Vec::new();
+        command
+            .find_subcommand_mut("wrap")
+            .unwrap()
+            .write_long_help(&mut help)
+            .unwrap();
+        command
+            .find_subcommand_mut("proxy")
+            .unwrap()
+            .write_long_help(&mut help)
+            .unwrap();
+        let help = String::from_utf8(help).unwrap();
+
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        assert!(!help.contains("help-secret-sentinel"));
+    }
+}
