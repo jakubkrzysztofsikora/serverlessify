@@ -27,6 +27,7 @@ const UPSTREAM_SSE: &str =
 
 struct FakeVm {
     state: Mutex<VmState>,
+    public_ip: Mutex<Option<IpAddr>>,
     start_calls: AtomicUsize,
     stop_calls: AtomicUsize,
     fail_start: bool,
@@ -37,12 +38,27 @@ impl FakeVm {
     fn new(state: VmState, fail_start: bool) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(state),
+            public_ip: Mutex::new(None),
             start_calls: AtomicUsize::new(0),
             stop_calls: AtomicUsize::new(0),
             fail_start,
             start_gate: None,
         })
     }
+
+    fn gated(state: VmState) -> (Arc<Self>, Arc<Notify>) {
+        let gate = Arc::new(Notify::new());
+        let vm = Arc::new(Self {
+            state: Mutex::new(state),
+            public_ip: Mutex::new(None),
+            start_calls: AtomicUsize::new(0),
+            stop_calls: AtomicUsize::new(0),
+            fail_start: false,
+            start_gate: Some(Arc::clone(&gate)),
+        });
+        (vm, gate)
+    }
+}
 
     fn gated(state: VmState) -> (Arc<Self>, Arc<Notify>) {
         let gate = Arc::new(Notify::new());
@@ -63,12 +79,8 @@ impl CloudProvider for FakeVm {
         "fake"
     }
 
-    async fn get_status(&self) -> Result<VmState, CloudError> {
-        Ok(*self.state.lock().await)
-    }
-
     async fn get_public_ip(&self) -> Result<Option<IpAddr>, CloudError> {
-        Ok(None)
+        Ok(*self.public_ip.lock().await)
     }
 
     async fn start_vm(&self) -> Result<(), CloudError> {
@@ -97,12 +109,20 @@ struct Seen {
     authorization: Option<String>,
     accept_encoding: Option<String>,
     proxy_token_present: bool,
+    connection_present: bool,
+    client_hop_present: bool,
+    proxy_authorization_present: bool,
 }
 
 #[derive(Default)]
 struct UpstreamState {
     ready: AtomicBool,
+    health_calls: AtomicUsize,
     seen: StdMutex<Vec<Seen>>,
+    headers_started: Notify,
+    headers_release: Notify,
+    error_body_started: Notify,
+    error_body_release: Notify,
 }
 
 struct Upstream {
@@ -121,10 +141,14 @@ fn record(state: &UpstreamState, headers: &HeaderMap) {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned),
         proxy_token_present: headers.contains_key("x-serverlessify-proxy-token"),
+        connection_present: headers.contains_key("connection"),
+        client_hop_present: headers.contains_key("x-client-hop"),
+        proxy_authorization_present: headers.contains_key("proxy-authorization"),
     });
 }
 
 async fn health(State(state): State<Arc<UpstreamState>>) -> StatusCode {
+    state.health_calls.fetch_add(1, Ordering::SeqCst);
     if state.ready.load(Ordering::SeqCst) {
         StatusCode::OK
     } else {
@@ -139,6 +163,25 @@ async fn completions(
 ) -> Response {
     record(&state, &headers);
     let body = String::from_utf8_lossy(&body);
+    if body.contains("stall_before_headers") {
+        state.headers_started.notify_one();
+        state.headers_release.notified().await;
+    }
+    if body.contains("stall_error_body") {
+        let error_state = Arc::clone(&state);
+        let error_body = futures_util::stream::once(async move {
+            error_state.error_body_started.notify_one();
+            error_state.error_body_release.notified().await;
+            Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(
+                br#"{"error":{"message":"context too long"}}"#,
+            ))
+        });
+        return Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(error_body))
+            .unwrap();
+    }
     if body.contains("force_error") {
         return (
             StatusCode::BAD_REQUEST,
@@ -148,7 +191,15 @@ async fn completions(
             .into_response();
     }
     if body.contains(r#""stream":true"#) {
-        return ([(header::CONTENT_TYPE, "text/event-stream")], UPSTREAM_SSE).into_response();
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header("connection", "x-upstream-hop, keep-alive")
+            .header("x-upstream-hop", "remove")
+            .header("keep-alive", "timeout=5")
+            .header("proxy-authenticate", "Basic realm=example")
+            .body(Body::from(UPSTREAM_SSE))
+            .unwrap();
     }
     (
         [(header::CONTENT_TYPE, "application/json")],
@@ -168,6 +219,7 @@ async fn spawn_upstream(ready: bool) -> Upstream {
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/chat/completions", post(completions))
+        .route("/v1/completions", post(completions))
         .route("/v1/models", get(models))
         .with_state(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -212,10 +264,11 @@ fn base_state(vm: Arc<FakeVm>, target_url: &str, lifecycle: LifecycleState) -> A
     }
 }
 
-fn chat_request(body: &str) -> Request<Body> {
+fn completion_request(path: &str, body: &str) -> Request<Body> {
     Request::builder()
         .method(Method::POST)
-        .uri("/v1/chat/completions")
+        .uri(path)
+        .header(header::HOST, "127.0.0.1")
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::AUTHORIZATION, "Bearer client-key")
         .header("x-serverlessify-proxy-token", "proxy-secret")
@@ -223,9 +276,18 @@ fn chat_request(body: &str) -> Request<Body> {
         .unwrap()
 }
 
+fn chat_request(body: &str) -> Request<Body> {
+    completion_request("/v1/chat/completions", body)
+}
+
+fn legacy_completion_request(body: &str) -> Request<Body> {
+    completion_request("/v1/completions", body)
+}
+
 fn models_request() -> Request<Body> {
     Request::builder()
         .uri("/v1/models")
+        .header(header::HOST, "127.0.0.1")
         .body(Body::empty())
         .unwrap()
 }

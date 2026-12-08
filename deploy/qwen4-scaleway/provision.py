@@ -137,12 +137,22 @@ def main() -> None:
         server = scw("instance", "server", "get", server["id"], f"zone={ZONE}")
         server = server.get("server", server)
 
+    write_resources(server, sg_id, start)
+
+
+def write_resources(server: dict, sg_id: str, start: bool) -> None:
+    previous = json.loads(RESOURCES.read_text()) if RESOURCES.exists() else {}
+    tailnet_ip = previous.get("tailnet_ip")
+    if start:
+        found = wait_for_tailnet_ip()
+        if not found:
+            sys.exit(f"VM did not join the tailnet; {RESOURCES.name} left unchanged")
+        tailnet_ip = found
     ips = server.get("public_ips") or []
     public_ip = ips[0]["address"] if ips else (server.get("public_ip") or {}).get("address")
-    tailnet_ip = wait_for_tailnet_ip() if start else None
-    RESOURCES.write_text(json.dumps({
+    private_write(RESOURCES, json.dumps({
         "zone": ZONE, "project_id": PROJECT, "server_id": server["id"], "server_name": NAME,
-        "security_group_id": sg_id, "public_ip": tailnet_ip or public_ip, "public_ip_unreachable": public_ip,
+        "security_group_id": sg_id, "public_ip": public_ip, "tailnet_ip": tailnet_ip,
         "server_type": SERVER_TYPE, "served_model_name": "qwen4-35b", "vllm_port": 8000,
     }, indent=2) + "\n")
     print(json.dumps({"server_id": server["id"], "state": server["state"], "tailnet_ip": tailnet_ip, "zone": ZONE}))
