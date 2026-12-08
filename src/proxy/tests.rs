@@ -1409,6 +1409,25 @@ async fn start_echo_fallback() -> (String, tokio::task::JoinHandle<()>) {
     )
 }
 
+async fn start_sse_fallback() -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new().fallback(any(|_: HeaderMap, _: axum::body::Bytes| async {
+        axum::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n",
+            ))
+            .unwrap()
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (
+        url,
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }),
+    )
+}
+
 fn fallback_state(
     provider: Arc<TestProvider>,
     fallback_url: &str,
@@ -1432,6 +1451,52 @@ fn chat_request(body: &str) -> Request<Body> {
         .header("content-type", "application/json")
         .body(Body::from(body.to_owned()))
         .unwrap()
+}
+#[tokio::test]
+async fn exhausted_budget_uncertain_state_uses_fallback_with_marker() {
+    let (fallback_url, task) = start_echo_fallback().await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let state = fallback_state(provider, &fallback_url, 7_200);
+    *state.lifecycle.lock().await = LifecycleState::Uncertain;
+
+    let response = handle_proxy(
+        State(state),
+        chat_request(r#"{"model":"qwen4-35b","messages":[]}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-serverlessify-fallback"], "1");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("Bearer fallback-key"), "{text}");
+    assert!(text.contains("fallback-model"), "{text}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn exhausted_budget_uncertain_state_streams_status_then_answer() {
+    let (fallback_url, task) = start_sse_fallback().await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let state = fallback_state(provider, &fallback_url, 7_200);
+    *state.lifecycle.lock().await = LifecycleState::Uncertain;
+
+    let response = handle_proxy(
+        State(state),
+        chat_request(r#"{"model":"qwen4-35b","stream":true,"messages":[]}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("Answering from the fallback model"), "{text}");
+    assert!(text.contains("OK"), "{text}");
+    task.abort();
 }
 
 #[tokio::test]

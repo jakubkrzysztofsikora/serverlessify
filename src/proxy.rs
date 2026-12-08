@@ -292,6 +292,9 @@ impl AppState {
                     LifecycleState::Starting(result) => StartupAction::WaitForStart(result.clone()),
                     LifecycleState::Stopping => StartupAction::WaitForStop,
                     LifecycleState::Uncertain => {
+                        if let Some(message) = self.budget.refusal(Self::now_epoch()) {
+                            return Err(message);
+                        }
                         return Err("VM state is uncertain; refusing request".to_owned());
                     }
                     LifecycleState::Stopped => {

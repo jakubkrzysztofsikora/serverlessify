@@ -23,7 +23,7 @@ done
 
 The proxy listens on `127.0.0.1:8130`. `run-qwen4-proxy.sh` reads the vLLM key from `qwen4.env` and the Scaleway key from `scw config get secret-key` at start and stores neither. It sets a 900 s idle timeout, a 900 s cold-start limit, a 10 s status interval, `--wake-on-completions-only`, and the default 2 h daily limit (`SERVERLESSIFY_DAILY_LIMIT_HOURS` overrides, usage kept in `~/.config/serverlessify/qwen4-daily.json`).
 
-Fallback: when Scaleway reports the GPU out of stock, or the daily limit is reached, completions go straight to the Kaggle tunnel `https://qwen36-kaggle.jakub.team` (not through NexGate, which can route elsewhere) as model `qwen4-35b`. Kaggle runs the same Qwen4-35B-A3B as GGUF (Unsloth dynamic quant) with llama.cpp on 2x T4; notebook `~/Repos/personal/modal-llm-serve/kaggle/qwen4-kaggle-serve.ipynb`. The key is `QWEN4_FALLBACK_BEARER` in `qwen4.env`. If the Kaggle session is dead the tunnel returns 5xx; relaunch with `kaggle kernels push -p ~/Repos/personal/modal-llm-serve/kaggle` (build + download + load take about 25 min).
+Fallback: when Scaleway reports the GPU out of stock, or the daily limit is reached, completions go directly to `https://qwen4-kaggle.jakub.team` as model `qwen4-35b`. The notebook is `~/Repos/personal/modal-llm-serve/kaggle/qwen4`, serving Qwen4-35B-A3B GGUF with llama.cpp on 2x T4. The key is `QWEN4_FALLBACK_BEARER` in `qwen4.env`. Relaunch only that kernel with `kaggle kernels push -p ~/Repos/personal/modal-llm-serve/kaggle/qwen4`. No NexGate Qwen3.6 Kaggle route is used.
 
 Point a client at `http://127.0.0.1:8130/v1` with no credentials; the proxy adds the bearer. For omp, add this to `~/.omp/agent/models.yml`:
 
