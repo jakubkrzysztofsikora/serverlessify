@@ -77,6 +77,7 @@ struct Fallback {
     url: String,
     auth: Option<HeaderValue>,
     model: Option<String>,
+    redirect_delay: Duration,
 }
 
 struct ColdStartUx {
@@ -550,6 +551,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
                 url,
                 auth,
                 model: cfg.fallback_model.filter(|model| !model.is_empty()),
+                redirect_delay: Duration::from_secs(150),
             })
         }
         None => None,
@@ -1022,7 +1024,6 @@ impl AppState {
             .path_and_query()
             .map(|pq| pq.as_str())
             .unwrap_or("/");
-        let url = format!("{}{}", fallback.url.trim_end_matches('/'), path);
         let body = match &fallback.model {
             Some(model) => with_model(body, model),
             None => body.clone(),
@@ -1032,14 +1033,49 @@ impl AppState {
         if let Some(auth) = &fallback.auth {
             headers.insert(header::AUTHORIZATION, auth.clone());
         }
-        Some(
-            self.http_client
-                .request(parts.method.clone(), url)
-                .headers(headers)
-                .body(body)
+
+        let started = Instant::now();
+        let mut url = fallback.url.trim_end_matches('/').to_owned() + path;
+        loop {
+            let result = self
+                .http_client
+                .request(parts.method.clone(), &url)
+                .headers(headers.clone())
+                .body(body.clone())
                 .send()
-                .await,
-        )
+                .await;
+            match result {
+                Ok(response)
+                    if matches!(
+                        response.status(),
+                        StatusCode::SEE_OTHER
+                            | StatusCode::TEMPORARY_REDIRECT
+                            | StatusCode::PERMANENT_REDIRECT
+                    ) =>
+                {
+                    if started.elapsed() >= Duration::from_secs(900) {
+                        return Some(Ok(response));
+                    }
+                    let Some(location) = response
+                        .headers()
+                        .get(header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned)
+                    else {
+                        return Some(Ok(response));
+                    };
+                    let Ok(base) = reqwest::Url::parse(&url) else {
+                        return Some(Ok(response));
+                    };
+                    let Ok(next) = base.join(&location) else {
+                        return Some(Ok(response));
+                    };
+                    url = next.to_string();
+                    tokio::time::sleep(fallback.redirect_delay).await;
+                }
+                other => return Some(other),
+            }
+        }
     }
 }
 

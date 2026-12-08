@@ -23,7 +23,7 @@ done
 
 The proxy listens on `127.0.0.1:8130`. `run-qwen4-proxy.sh` reads the vLLM key from `qwen4.env` and the Scaleway key from `scw config get secret-key` at start and stores neither. It sets a 900 s idle timeout, a 900 s cold-start limit, a 10 s status interval, `--wake-on-completions-only`, and the default 2 h daily limit (`SERVERLESSIFY_DAILY_LIMIT_HOURS` overrides, usage kept in `~/.config/serverlessify/qwen4-daily.json`).
 
-Fallback: when Scaleway reports the GPU out of stock, or the daily limit is reached, completions go directly to `https://qwen4-kaggle.jakub.team` as model `qwen4-35b`. The notebook is `~/Repos/personal/modal-llm-serve/kaggle/qwen4`, serving Qwen4-35B-A3B GGUF with llama.cpp on 2x T4. The key is `QWEN4_FALLBACK_BEARER` in `qwen4.env`. Relaunch only that kernel with `kaggle kernels push -p ~/Repos/personal/modal-llm-serve/kaggle/qwen4`. No NexGate Qwen3.6 Kaggle route is used.
+Fallback: when Scaleway reports the GPU out of stock or the daily limit is reached, completions go directly to the deployed Qwen4 Modal app `https://east-empire-company--qwen4-modal-vllm-serve.us-east.modal.run` as model `qwen4-35b`. The source is `~/Repos/personal/modal-llm-serve/serve_qwen4.py`; no Kaggle or Qwen3.6 fallback is used.
 
 Point a client at `http://127.0.0.1:8130/v1` with no credentials; the proxy adds the bearer. For omp, add this to `~/.omp/agent/models.yml`:
 

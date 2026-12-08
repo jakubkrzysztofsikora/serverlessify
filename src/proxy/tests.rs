@@ -8,9 +8,9 @@ use async_trait::async_trait;
 use axum::{
     body::Body,
     extract::State,
-    http::{HeaderMap, Request, StatusCode},
+    http::{header, HeaderMap, Request, StatusCode},
     response::IntoResponse,
-    routing::{any, get},
+    routing::{any, get, post},
     Json, Router,
 };
 use futures_util::StreamExt;
@@ -1438,6 +1438,7 @@ fn fallback_state(
         url: fallback_url.to_owned(),
         auth: Some("Bearer fallback-key".parse().unwrap()),
         model: Some("fallback-model".to_owned()),
+        redirect_delay: Duration::from_millis(1),
     });
     state
 }
@@ -1451,6 +1452,63 @@ fn chat_request(body: &str) -> Request<Body> {
         .header("content-type", "application/json")
         .body(Body::from(body.to_owned()))
         .unwrap()
+}
+
+async fn start_redirect_fallback() -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route("/attempt", post(|| async {
+            axum::http::Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, "/ready")
+                .body(Body::empty())
+                .unwrap()
+        }))
+        .route("/ready", post(|body: axum::body::Bytes| async move {
+            Json(serde_json::json!({"answer":"after-redirect","body":String::from_utf8_lossy(&body)}))
+        }))
+        .fallback(post(|| async {
+            axum::http::Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, "/attempt")
+                .body(Body::empty())
+                .unwrap()
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (
+        url,
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }),
+    )
+}
+
+#[tokio::test]
+async fn out_of_stock_follows_redirecting_modal_style_fallback_to_ready_response() {
+    let (fallback_url, task) = start_redirect_fallback().await;
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.out_of_stock = true;
+    let mut state = state_with_budget(Arc::new(provider), LifecycleState::Stopped, 0);
+    Arc::get_mut(&mut state).unwrap().ux.fallback = Some(super::Fallback {
+        url: fallback_url,
+        auth: None,
+        model: Some("qwen4-35b".to_owned()),
+        redirect_delay: Duration::from_millis(1),
+    });
+
+    let response = handle_proxy(
+        State(state),
+        chat_request(r#"{"model":"qwen4-35b","messages":[]}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["answer"], "after-redirect");
+    task.abort();
 }
 #[tokio::test]
 async fn exhausted_budget_uncertain_state_uses_fallback_with_marker() {
