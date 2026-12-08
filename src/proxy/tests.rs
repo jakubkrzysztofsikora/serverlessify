@@ -1,6 +1,6 @@
 use super::{
-    handle_proxy, handle_register, spawn_idle_watcher, AppState, ColdStartUx, LifecycleState,
-    RegisterPayload,
+    handle_proxy, handle_register, run_proxy, spawn_idle_watcher, AppState, ColdStartUx,
+    LifecycleState, ProxyConfig, RegisterPayload,
 };
 use crate::cloud::{CloudError, CloudProvider, VmState};
 use async_trait::async_trait;
@@ -154,6 +154,7 @@ fn test_state_with_proxy_token(
             .build()
             .unwrap(),
         in_flight: AtomicUsize::new(0),
+        idle_stop_blockers: AtomicUsize::new(0),
         last_activity_epoch: AtomicU64::new(AppState::now_epoch()),
         lifecycle: Mutex::new(lifecycle),
         ready_notify: Notify::new(),
@@ -168,7 +169,11 @@ fn registration_headers(token: &str) -> HeaderMap {
 }
 
 fn get_request(path: &str) -> Request<Body> {
-    Request::builder().uri(path).body(Body::empty()).unwrap()
+    Request::builder()
+        .uri(path)
+        .header("host", "127.0.0.1")
+        .body(Body::empty())
+        .unwrap()
 }
 
 async fn start_upstream() -> (String, tokio::task::JoinHandle<()>) {
@@ -478,6 +483,55 @@ async fn registration_rejects_untrusted_target() {
 
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(*state.target_url.read().await, "http://192.0.2.10:8000");
+}
+
+#[tokio::test]
+async fn registration_stores_canonical_ipv4_ipv6_and_https_origins() {
+    let cases = [
+        (
+            "http://192.0.2.10:8000",
+            "http://192.0.2.10:8000\\",
+            "192.0.2.10",
+            "http://192.0.2.10:8000",
+        ),
+        (
+            "http://[2001:db8::10]:8000",
+            "http://[2001:db8::10]:8000\\",
+            "2001:db8::10",
+            "http://[2001:db8::10]:8000",
+        ),
+        (
+            "https://192.0.2.10:8443",
+            "https://192.0.2.10:8443",
+            "192.0.2.10",
+            "https://192.0.2.10:8443",
+        ),
+    ];
+
+    for (current_url, target_url, ip, expected_url) in cases {
+        let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+        *provider.public_ip.lock().await = Some(ip.parse().unwrap());
+        let state = test_state(
+            provider,
+            current_url,
+            LifecycleState::Running,
+            Duration::from_secs(60),
+            Duration::from_secs(1),
+            Some("test-registration-key"),
+        );
+        let response = handle_register(
+            State(Arc::clone(&state)),
+            registration_headers("test-registration-key"),
+            Json(RegisterPayload {
+                target_url: target_url.to_owned(),
+            }),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), StatusCode::OK, "{target_url}");
+        assert_eq!(*state.target_url.read().await, expected_url, "{target_url}");
+    }
 }
 
 #[tokio::test]
@@ -1152,11 +1206,7 @@ fn initial_provider_states_are_conservative() {
         super::lifecycle_for_initial_status(&Ok(VmState::StoppedAllocated)),
         LifecycleState::Stopped
     ));
-    for status in [
-        VmState::Starting,
-        VmState::Stopping,
-        VmState::Unknown,
-    ] {
+    for status in [VmState::Starting, VmState::Stopping, VmState::Unknown] {
         assert!(matches!(
             super::lifecycle_for_initial_status(&Ok(status)),
             LifecycleState::Uncertain
@@ -1172,11 +1222,7 @@ fn initial_provider_states_are_conservative() {
 #[tokio::test]
 async fn stopped_allocated_vm_starts_before_forwarding() {
     let (target_url, upstream_task) = start_upstream().await;
-    let provider = Arc::new(TestProvider::new(
-        VmState::StoppedAllocated,
-        false,
-        false,
-    ));
+    let provider = Arc::new(TestProvider::new(VmState::StoppedAllocated, false, false));
     let state = test_state(
         Arc::clone(&provider),
         &target_url,
@@ -1191,4 +1237,27 @@ async fn stopped_allocated_vm_starts_before_forwarding() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
     upstream_task.abort();
+}
+#[tokio::test]
+async fn invalid_target_url_is_rejected_before_provider_lookup() {
+    let occupied_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+
+    let result = run_proxy(ProxyConfig {
+        listen: occupied_listener.local_addr().unwrap(),
+        target_url: "203.0.113.10:8000".to_owned(),
+        health_path: "/health".to_owned(),
+        idle_timeout_secs: 60,
+        cold_start_timeout_secs: 60,
+        admin_token: None,
+        proxy_token: None,
+        upstream_bearer: None,
+        status_interval_secs: 10,
+        wake_on_completions_only: false,
+        provider: provider.clone(),
+    })
+    .await;
+
+    assert!(result.is_err());
+    assert_eq!(provider.status_calls.load(Ordering::SeqCst), 0);
 }

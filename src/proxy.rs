@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex as StdMutex, MutexGuard,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -58,6 +58,7 @@ struct AppState {
     http_client: reqwest::Client,
     health_client: reqwest::Client,
     in_flight: AtomicUsize,
+    idle_stop_blockers: AtomicUsize,
     last_activity_epoch: AtomicU64,
     lifecycle: Mutex<LifecycleState>,
     ready_notify: Notify,
@@ -89,6 +90,14 @@ enum Probe {
     Healthy,
     ServiceStarting,
     VmUnreachable,
+}
+fn url_ip(url: &reqwest::Url) -> Option<IpAddr> {
+    let host = url.host_str()?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse().ok()
 }
 
 fn is_connection_refused(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -136,6 +145,7 @@ impl InFlightGuard {
     fn new(state: Arc<AppState>, refreshes_idle: bool) -> Self {
         state.in_flight.fetch_add(1, Ordering::SeqCst);
         if refreshes_idle {
+            state.idle_stop_blockers.fetch_add(1, Ordering::SeqCst);
             state.touch_activity();
         }
         Self {
@@ -149,6 +159,7 @@ impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.state.in_flight.fetch_sub(1, Ordering::SeqCst);
         if self.refreshes_idle {
+            self.state.idle_stop_blockers.fetch_sub(1, Ordering::SeqCst);
             self.state.touch_activity();
         }
     }
@@ -174,6 +185,7 @@ impl AppState {
 
     async fn probe_upstream(&self) -> Probe {
         let base = self.target_url.read().await.clone();
+
         let url = format!(
             "{}/{}",
             base.trim_end_matches('/'),
@@ -411,12 +423,22 @@ impl AppState {
     }
 }
 
-
 fn lifecycle_for_initial_status(status: &Result<VmState, CloudError>) -> LifecycleState {
     match status {
         Ok(VmState::Running) => LifecycleState::Running,
         Ok(VmState::Stopped | VmState::StoppedAllocated) => LifecycleState::Stopped,
         _ => LifecycleState::Uncertain,
+    }
+}
+
+const INVALID_TARGET_URL: &str = "Target URL must be an absolute HTTP(S) URL with a host";
+
+fn validate_target_url(target_url: &str) -> Result<(), &'static str> {
+    let url = reqwest::Url::parse(target_url).map_err(|_| INVALID_TARGET_URL)?;
+    if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() {
+        Ok(())
+    } else {
+        Err(INVALID_TARGET_URL)
     }
 }
 
@@ -432,6 +454,9 @@ fn validate_proxy_listener(
 }
 
 pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(message) = validate_target_url(&cfg.target_url) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
+    }
     if let Err(message) = validate_proxy_listener(cfg.listen, cfg.proxy_token.as_deref()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
     }
@@ -491,6 +516,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
             .timeout(Duration::from_secs(3))
             .build()?,
         in_flight: AtomicUsize::new(0),
+        idle_stop_blockers: AtomicUsize::new(0),
         last_activity_epoch: AtomicU64::new(AppState::now_epoch()),
         lifecycle: Mutex::new(initial_lifecycle),
         ready_notify: Notify::new(),
@@ -530,7 +556,7 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                 match &*lifecycle {
                     LifecycleState::Uncertain => IdleAction::Reconcile,
                     LifecycleState::Running
-                        if state.in_flight.load(Ordering::SeqCst) == 0
+                        if state.idle_stop_blockers.load(Ordering::SeqCst) == 0
                             && state.idle_secs() >= state.idle_timeout.as_secs() =>
                     {
                         *lifecycle = LifecycleState::Stopping;
@@ -567,7 +593,9 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                 IdleAction::Stop => {
                     info!(
                         idle_secs = state.idle_secs(),
-                        "Idle timeout reached with 0 active requests — shutting down VM"
+                        in_flight = state.in_flight.load(Ordering::SeqCst),
+                        idle_stop_blockers = state.idle_stop_blockers.load(Ordering::SeqCst),
+                        "Idle timeout reached; shutting down VM"
                     );
                     let stop_started = Instant::now();
                     let stop_result =
@@ -624,24 +652,17 @@ fn registration_target_allowed(
     let Ok(current) = reqwest::Url::parse(current_url) else {
         return Some(false);
     };
-    let Some(target_ip) = target
-        .host_str()
-        .and_then(|host| host.parse::<IpAddr>().ok())
-    else {
+    let Some(target_ip) = url_ip(&target) else {
         return Some(false);
     };
-    let expected_ip = provider_ip.or_else(|| {
-        current
-            .host_str()
-            .and_then(|host| host.parse::<IpAddr>().ok())
-            .filter(|ip| ip.is_loopback())
-    });
+    let expected_ip = provider_ip.or_else(|| url_ip(&current).filter(|ip| ip.is_loopback()));
     let Some(expected_ip) = expected_ip else {
         return None;
     };
 
     Some(
-        target.scheme() == "http"
+        matches!(target.scheme(), "http" | "https")
+            && target.scheme() == current.scheme()
             && target.username().is_empty()
             && target.password().is_none()
             && target.path() == "/"
@@ -671,6 +692,12 @@ async fn handle_register(
         return (StatusCode::UNAUTHORIZED, "Invalid authorization").into_response();
     }
 
+    let target_url = match reqwest::Url::parse(&payload.target_url) {
+        Ok(target) => target.to_string().trim_end_matches('/').to_owned(),
+        Err(_) => {
+            return (StatusCode::BAD_REQUEST, "Invalid registration target").into_response();
+        }
+    };
     let current_url = state.target_url.read().await.clone();
     let provider_ip = match state.provider.get_public_ip().await {
         Ok(ip) => ip,
@@ -683,7 +710,7 @@ async fn handle_register(
                 .into_response();
         }
     };
-    match registration_target_allowed(&payload.target_url, &current_url, provider_ip) {
+    match registration_target_allowed(&target_url, &current_url, provider_ip) {
         Some(true) => {}
         Some(false) => {
             return (StatusCode::BAD_REQUEST, "Invalid registration target").into_response();
@@ -699,16 +726,16 @@ async fn handle_register(
 
     {
         let mut target = state.target_url.write().await;
-        *target = payload.target_url.clone();
+        *target = target_url.clone();
     }
 
-    info!(target_url = %payload.target_url, "Registered wrapped VM workload");
+    info!(target_url = %target_url, "Registered wrapped VM workload");
 
     (
         StatusCode::OK,
         Json(RegisterResponse {
             status: "registered",
-            target_url: payload.target_url,
+            target_url,
         }),
     )
         .into_response()
@@ -717,21 +744,54 @@ async fn handle_register(
 const MAX_COMPLETION_BODY_BYTES: usize = 64 * 1024 * 1024;
 const STATUS_CHANNEL_DEPTH: usize = 32;
 
-fn proxy_token_ok(state: &AppState, headers: &HeaderMap) -> bool {
+fn tokenless_local_request_ok(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::ORIGIN) {
+        return false;
+    }
+    if headers.get("sec-fetch-site").is_some_and(|value| {
+        value
+            .to_str()
+            .map_or(true, |site| !site.eq_ignore_ascii_case("none"))
+    }) {
+        return false;
+    }
+    let Some(authority) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(&format!("http://{authority}")) else {
+        return false;
+    };
+    if url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    url.host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))
+        || url_ip(&url).is_some_and(|address| address.is_loopback())
+}
+
+fn proxy_access_failure(state: &AppState, headers: &HeaderMap) -> Option<StatusCode> {
     match state.proxy_token.as_deref() {
-        None => true,
+        None => (!tokenless_local_request_ok(headers)).then_some(StatusCode::FORBIDDEN),
         Some(expected) => {
-            headers
+            let actual = headers
                 .get("x-serverlessify-proxy-token")
-                .and_then(|value| value.to_str().ok())
-                == Some(expected)
+                .and_then(|value| value.to_str().ok());
+            (actual != Some(expected)).then_some(StatusCode::UNAUTHORIZED)
         }
     }
 }
 
 async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !proxy_token_ok(&state, &headers) {
-        return (StatusCode::UNAUTHORIZED, "Invalid authorization").into_response();
+    if let Some(status) = proxy_access_failure(&state, &headers) {
+        return (status, "Request denied").into_response();
     }
 
     let lifecycle = state.lifecycle_label().await;
@@ -752,6 +812,38 @@ enum UpstreamBody {
     Stream(Body),
     Buffered(Bytes),
 }
+struct UpstreamSendError {
+    error: reqwest::Error,
+    client_body_failed: bool,
+}
+
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let connection_tokens = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
+    for name in connection_tokens {
+        headers.remove(name.as_str());
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
 
 impl AppState {
     fn upstream_headers(
@@ -761,12 +853,12 @@ impl AppState {
         identity_encoding: bool,
     ) -> HeaderMap {
         let mut headers = parts.headers.clone();
+        strip_hop_by_hop(&mut headers);
         headers.remove(header::HOST);
         headers.remove("x-serverlessify-proxy-token");
         headers.remove("x-serverlessify-token");
         if buffered {
             headers.remove(header::CONTENT_LENGTH);
-            headers.remove(header::TRANSFER_ENCODING);
         }
         if identity_encoding {
             headers.insert(
@@ -779,13 +871,12 @@ impl AppState {
         }
         headers
     }
-
     async fn send_upstream(
         &self,
         parts: &Parts,
         body: UpstreamBody,
         identity_encoding: bool,
-    ) -> Result<reqwest::Response, reqwest::Error> {
+    ) -> Result<reqwest::Response, UpstreamSendError> {
         let base_url = self.target_url.read().await.clone();
         let path_and_query = parts
             .uri
@@ -798,14 +889,28 @@ impl AppState {
             .http_client
             .request(parts.method.clone(), url)
             .headers(self.upstream_headers(parts, buffered, identity_encoding));
-        match body {
+        let (request, source_body_failure) = match body {
             UpstreamBody::Stream(body) => {
-                request.body(reqwest::Body::wrap_stream(body.into_data_stream()))
+                let source_body_failure = Arc::new(AtomicBool::new(false));
+                let stream_failure = Arc::clone(&source_body_failure);
+                let body = body.into_data_stream().inspect(move |result| {
+                    if result.is_err() {
+                        stream_failure.store(true, Ordering::SeqCst);
+                    }
+                });
+                (
+                    request.body(reqwest::Body::wrap_stream(body)),
+                    Some(source_body_failure),
+                )
             }
-            UpstreamBody::Buffered(bytes) => request.body(bytes),
-        }
-        .send()
-        .await
+            UpstreamBody::Buffered(bytes) => (request.body(bytes), None),
+        };
+        request.send().await.map_err(|error| UpstreamSendError {
+            error,
+            client_body_failed: source_body_failure
+                .map(|failed| failed.load(Ordering::SeqCst))
+                .unwrap_or(false),
+        })
     }
 }
 
@@ -819,11 +924,12 @@ fn unavailable(err: &str) -> Response {
 }
 
 async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Response {
-    if !proxy_token_ok(&state, req.headers()) {
-        return (StatusCode::UNAUTHORIZED, "Invalid authorization").into_response();
+    if let Some(status) = proxy_access_failure(&state, req.headers()) {
+        return (status, "Request denied").into_response();
     }
 
     let completion = sse::is_completion_call(req.method(), req.uri().path());
+    let chat_completion = sse::is_chat_completion_call(req.method(), req.uri().path());
     let completions_only = state.ux.wake_on_completions_only;
     let guard = InFlightGuard::new(Arc::clone(&state), completion || !completions_only);
     let (parts, body) = req.into_parts();
@@ -851,9 +957,11 @@ async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Respo
         }
     };
 
-    if let Some(streaming) = sse::parse_streaming_completion(&body) {
-        if state.lifecycle_label().await != LifecycleLabel::Running {
-            return stream_cold_start(state, guard, parts, body, streaming.model);
+    if chat_completion {
+        if let Some(streaming) = sse::parse_streaming_completion(&body) {
+            if state.lifecycle_label().await != LifecycleLabel::Running {
+                return stream_cold_start(state, guard, parts, body, streaming.model);
+            }
         }
     }
 
@@ -862,7 +970,6 @@ async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Respo
         Err(err) => unavailable(&err),
     }
 }
-
 async fn forward_upstream(
     state: Arc<AppState>,
     guard: InFlightGuard,
@@ -871,28 +978,48 @@ async fn forward_upstream(
 ) -> Response {
     let upstream_resp = match state.send_upstream(&parts, body, false).await {
         Ok(resp) => resp,
-        Err(err) => {
-            warn!(error = %err, "Upstream request failed");
-            state.mark_uncertain_if_running().await;
+        Err(UpstreamSendError {
+            error,
+            client_body_failed,
+        }) => {
+            warn!(error = %error, "Upstream request failed");
+            if !error.is_builder() && !client_body_failed {
+                state.mark_uncertain_if_running().await;
+            }
             return (StatusCode::BAD_GATEWAY, "Upstream request failed").into_response();
         }
     };
 
+    let mut response_headers = upstream_resp.headers().clone();
+    strip_hop_by_hop(&mut response_headers);
     let mut resp_builder = Response::builder().status(upstream_resp.status());
-    for (key, value) in upstream_resp.headers() {
+    for (key, value) in &response_headers {
         resp_builder = resp_builder.header(key, value);
     }
 
-    let stream = upstream_resp.bytes_stream().inspect(move |_| {
-        let _ = &guard;
-    });
+    let stream = upstream_resp
+        .bytes_stream()
+        .then({
+            let state = Arc::clone(&state);
+            move |chunk| {
+                let state = Arc::clone(&state);
+                async move {
+                    if chunk.is_err() {
+                        state.mark_uncertain_if_running().await;
+                    }
+                    chunk
+                }
+            }
+        })
+        .inspect(move |_| {
+            let _ = &guard;
+        });
     resp_builder
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Answers a streaming completion at once with `200 text/event-stream`, narrates the cold start as
-/// reasoning deltas so the client's watchdogs keep seeing events, then replays the request upstream.
+/// Keeps chat-completion streams alive through cold starts, then relays upstream events.
 fn stream_cold_start(
     state: Arc<AppState>,
     guard: InFlightGuard,
@@ -901,9 +1028,14 @@ fn stream_cold_start(
     model: String,
 ) -> Response {
     let (tx, rx) = mpsc::channel(STATUS_CHANNEL_DEPTH);
+    let cancellation = tx.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        relay_after_cold_start(&state, &parts, body, &model, tx).await;
+        tokio::select! {
+            biased;
+            _ = cancellation.closed() => {}
+            _ = relay_after_cold_start(&state, &parts, body, &model, tx) => {}
+        }
     });
 
     let events = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -985,15 +1117,31 @@ async fn relay_after_cold_start(
     {
         Ok(resp) => resp,
         Err(err) => {
-            warn!(error = %err, "Upstream request failed after cold start");
-            state.mark_uncertain_if_running().await;
-            let _ = tx.send(sse::error_events("upstream request failed")).await;
+            warn!(error = %err.error, "Upstream request failed after cold start");
+            if !err.error.is_builder() && !err.client_body_failed {
+                state.mark_uncertain_if_running().await;
+            }
+            let _ = tx
+                .send(sse::error_events(
+                    "upstream request failed after cold start",
+                ))
+                .await;
             return;
         }
     };
     let status = upstream.status();
     if !status.is_success() {
-        let text = upstream.text().await.unwrap_or_default();
+        let text = match upstream.text().await {
+            Ok(text) => text,
+            Err(err) => {
+                warn!(error = %err, "Upstream error response failed");
+                state.mark_uncertain_if_running().await;
+                let _ = tx
+                    .send(sse::error_events("upstream error response interrupted"))
+                    .await;
+                return;
+            }
+        };
         let message = sse::upstream_error_message(status.as_u16(), &text);
         let _ = tx.send(sse::error_events(&message)).await;
         return;
@@ -1012,6 +1160,7 @@ async fn relay_after_cold_start(
                 }
                 Some(Err(err)) => {
                     warn!(error = %err, "Upstream stream failed");
+                    state.mark_uncertain_if_running().await;
                     let _ = tx.send(sse::error_events("upstream stream interrupted")).await;
                     return;
                 }

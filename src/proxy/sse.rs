@@ -7,7 +7,7 @@ use http::Method;
 use serde_json::{json, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// A request that asked for a streamed chat or text completion.
+/// A request that asked for a streamed chat completion.
 pub(super) struct StreamingCompletion {
     pub model: String,
 }
@@ -16,11 +16,14 @@ fn route(path: &str) -> &str {
     path.split('?').next().unwrap_or(path).trim_end_matches('/')
 }
 
-/// True for the OpenAI completion routes whose JSON body is worth inspecting for `"stream": true`.
+/// True for the OpenAI completion routes whose bodies are buffered.
 pub(super) fn is_completion_call(method: &Method, path: &str) -> bool {
     let route = route(path);
     method == Method::POST
         && (route.ends_with("/chat/completions") || route.ends_with("/completions"))
+}
+pub(super) fn is_chat_completion_call(method: &Method, path: &str) -> bool {
+    method == Method::POST && route(path).ends_with("/chat/completions")
 }
 
 pub(super) fn parse_streaming_completion(body: &[u8]) -> Option<StreamingCompletion> {

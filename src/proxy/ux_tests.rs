@@ -20,6 +20,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify, RwLock};
 
 const UPSTREAM_SSE: &str =
@@ -60,23 +61,14 @@ impl FakeVm {
     }
 }
 
-    fn gated(state: VmState) -> (Arc<Self>, Arc<Notify>) {
-        let gate = Arc::new(Notify::new());
-        let vm = Arc::new(Self {
-            state: Mutex::new(state),
-            start_calls: AtomicUsize::new(0),
-            stop_calls: AtomicUsize::new(0),
-            fail_start: false,
-            start_gate: Some(Arc::clone(&gate)),
-        });
-        (vm, gate)
-    }
-}
-
 #[async_trait]
 impl CloudProvider for FakeVm {
     fn name(&self) -> &'static str {
         "fake"
+    }
+
+    async fn get_status(&self) -> Result<VmState, CloudError> {
+        Ok(*self.state.lock().await)
     }
 
     async fn get_public_ip(&self) -> Result<Option<IpAddr>, CloudError> {
@@ -210,6 +202,10 @@ async fn completions(
 
 async fn models(State(state): State<Arc<UpstreamState>>, headers: HeaderMap) -> &'static str {
     record(&state, &headers);
+    if headers.contains_key("x-test-stall") {
+        state.headers_started.notify_one();
+        state.headers_release.notified().await;
+    }
     r#"{"data":[{"id":"qwen4-35b"}]}"#
 }
 
@@ -220,6 +216,7 @@ async fn spawn_upstream(ready: bool) -> Upstream {
         .route("/health", get(health))
         .route("/v1/chat/completions", post(completions))
         .route("/v1/completions", post(completions))
+        .route("/v1/embeddings", post(completions))
         .route("/v1/models", get(models))
         .with_state(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -230,6 +227,58 @@ async fn spawn_upstream(ready: bool) -> Upstream {
     Upstream {
         url: format!("http://{address}"),
         state,
+    }
+}
+async fn spawn_health_then_drop_upstream() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut health, _) = listener.accept().await.unwrap();
+        read_request_headers(&mut health).await;
+        health
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        drop(health);
+
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        read_request_headers(&mut upstream).await;
+    });
+    format!("http://{address}")
+}
+async fn spawn_truncated_response(health_first: bool) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if health_first {
+            let (mut health, _) = listener.accept().await.unwrap();
+            read_request_headers(&mut health).await;
+            health
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            drop(health);
+        }
+
+        let (mut upstream, _) = listener.accept().await.unwrap();
+        read_request_headers(&mut upstream).await;
+        upstream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n5\r\nhello\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    format!("http://{address}")
+}
+
+async fn read_request_headers(stream: &mut tokio::net::TcpStream) {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 1024];
+    while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert_ne!(read, 0);
+        bytes.extend_from_slice(&chunk[..read]);
     }
 }
 
@@ -252,6 +301,7 @@ fn base_state(vm: Arc<FakeVm>, target_url: &str, lifecycle: LifecycleState) -> A
             .build()
             .unwrap(),
         in_flight: AtomicUsize::new(0),
+        idle_stop_blockers: AtomicUsize::new(0),
         last_activity_epoch: AtomicU64::new(AppState::now_epoch()),
         lifecycle: Mutex::new(lifecycle),
         ready_notify: Notify::new(),
@@ -288,6 +338,14 @@ fn models_request() -> Request<Body> {
     Request::builder()
         .uri("/v1/models")
         .header(header::HOST, "127.0.0.1")
+        .body(Body::empty())
+        .unwrap()
+}
+fn stalled_models_request() -> Request<Body> {
+    Request::builder()
+        .uri("/v1/models")
+        .header(header::HOST, "127.0.0.1")
+        .header("x-test-stall", "true")
         .body(Body::empty())
         .unwrap()
 }
@@ -334,7 +392,9 @@ async fn wait_for(condition: impl Fn() -> bool) {
 }
 
 async fn status_json(state: &Arc<AppState>) -> serde_json::Value {
-    let response = handle_status(State(Arc::clone(state)), HeaderMap::new()).await;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+    let response = handle_status(State(Arc::clone(state)), headers).await;
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     serde_json::from_slice(&body).unwrap()
 }
@@ -432,6 +492,101 @@ async fn upstream_rejection_after_the_start_is_an_sse_error() {
     assert!(body.contains("upstream returned HTTP 400: context too long"));
     assert!(body.ends_with("data: [DONE]\n\n"));
 }
+#[tokio::test]
+async fn cold_stream_transport_failure_ends_with_error_and_marks_lifecycle_uncertain() {
+    let target_url = spawn_health_then_drop_upstream().await;
+    let vm = FakeVm::new(VmState::Stopped, false);
+    let state = Arc::new(base_state(vm, &target_url, LifecycleState::Stopped));
+
+    let response = handle_proxy(
+        State(Arc::clone(&state)),
+        chat_request(r#"{"stream":true}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = read_to_end(&mut event_stream(response)).await;
+
+    assert!(
+        body.contains("upstream request failed after cold start"),
+        "{body}"
+    );
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    assert!(matches!(
+        &*state.lifecycle.lock().await,
+        LifecycleState::Uncertain
+    ));
+}
+#[tokio::test]
+async fn cold_stream_body_failure_emits_error_and_marks_lifecycle_uncertain() {
+    let target_url = spawn_truncated_response(true).await;
+    let state = Arc::new(base_state(
+        FakeVm::new(VmState::Stopped, false),
+        &target_url,
+        LifecycleState::Stopped,
+    ));
+
+    let response = handle_proxy(
+        State(Arc::clone(&state)),
+        chat_request(r#"{"stream":true}"#),
+    )
+    .await;
+    let body = read_to_end(&mut event_stream(response)).await;
+
+    assert!(body.contains("upstream stream interrupted"), "{body}");
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    assert!(matches!(
+        &*state.lifecycle.lock().await,
+        LifecycleState::Uncertain
+    ));
+}
+
+#[tokio::test]
+async fn forwarded_response_body_failure_marks_lifecycle_uncertain() {
+    let target_url = spawn_truncated_response(false).await;
+    let state = Arc::new(base_state(
+        FakeVm::new(VmState::Running, false),
+        &target_url,
+        LifecycleState::Running,
+    ));
+
+    let response = handle_proxy(State(Arc::clone(&state)), models_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(to_bytes(response.into_body(), usize::MAX).await.is_err());
+    assert!(matches!(
+        &*state.lifecycle.lock().await,
+        LifecycleState::Uncertain
+    ));
+}
+#[tokio::test]
+async fn client_request_body_failure_does_not_mark_lifecycle_uncertain() {
+    let upstream = spawn_upstream(true).await;
+    let state = Arc::new(base_state(
+        FakeVm::new(VmState::Running, false),
+        &upstream.url,
+        LifecycleState::Running,
+    ));
+    let body = Body::from_stream(futures_util::stream::iter([
+        Ok::<_, std::io::Error>(Bytes::from_static(b"partial")),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "client body failed",
+        )),
+    ]));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/embeddings")
+        .header(header::HOST, "127.0.0.1")
+        .body(body)
+        .unwrap();
+
+    let response = handle_proxy(State(Arc::clone(&state)), request).await;
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(matches!(
+        &*state.lifecycle.lock().await,
+        LifecycleState::Running
+    ));
+}
 
 #[tokio::test]
 async fn non_streaming_completion_waits_for_the_vm_and_returns_plain_json() {
@@ -465,6 +620,33 @@ async fn non_streaming_completion_waits_for_the_vm_and_returns_plain_json() {
 }
 
 #[tokio::test]
+async fn legacy_completion_stream_waits_silently_then_relays_upstream_events() {
+    let upstream = spawn_upstream(false).await;
+    let vm = FakeVm::new(VmState::Stopped, false);
+    let state = Arc::new(base_state(
+        Arc::clone(&vm),
+        &upstream.url,
+        LifecycleState::Stopped,
+    ));
+
+    let ready = Arc::clone(&upstream.state);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ready.ready.store(true, Ordering::SeqCst);
+    });
+    let response = handle_proxy(
+        State(Arc::clone(&state)),
+        legacy_completion_request(r#"{"model":"qwen4-35b","stream":true}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&body[..], UPSTREAM_SSE.as_bytes());
+    assert_eq!(vm.start_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn running_vm_streams_straight_through_without_narration() {
     let upstream = spawn_upstream(true).await;
     let vm = FakeVm::new(VmState::Running, false);
@@ -474,20 +656,41 @@ async fn running_vm_streams_straight_through_without_narration() {
         LifecycleState::Running,
     ));
 
-    let response = handle_proxy(
-        State(Arc::clone(&state)),
-        chat_request(r#"{"model":"qwen4-35b","stream":true}"#),
-    )
-    .await;
+    let mut request = chat_request(r#"{"model":"qwen4-35b","stream":true}"#);
+    request.headers_mut().insert(
+        "connection",
+        HeaderValue::from_static("x-client-hop, keep-alive"),
+    );
+    request
+        .headers_mut()
+        .insert("x-client-hop", HeaderValue::from_static("remove"));
+    request.headers_mut().insert(
+        "proxy-authorization",
+        HeaderValue::from_static("Basic client"),
+    );
+    let response = handle_proxy(State(Arc::clone(&state)), request).await;
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
         "text/event-stream"
     );
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "x-upstream-hop",
+    ] {
+        assert!(!response.headers().contains_key(name), "{name}");
+    }
     let body = read_to_end(&mut event_stream(response)).await;
 
     assert_eq!(body, UPSTREAM_SSE);
     assert_eq!(vm.start_calls.load(Ordering::SeqCst), 0);
     wait_for(|| state.in_flight.load(Ordering::SeqCst) == 0).await;
+    let seen = upstream.state.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].connection_present);
+    assert!(!seen[0].client_hop_present);
+    assert!(!seen[0].proxy_authorization_present);
 }
 
 #[tokio::test]
@@ -509,12 +712,8 @@ async fn proxy_bearer_replaces_client_credentials_on_every_path() {
         let response = handle_proxy(State(Arc::clone(state)), chat_request(body)).await;
         read_to_end(&mut event_stream(response)).await;
     }
-    let models_request = Request::builder()
-        .uri("/v1/models")
-        .header(header::AUTHORIZATION, "Bearer client-key")
-        .body(Body::empty())
-        .unwrap();
-    let response = handle_proxy(State(Arc::clone(&running)), models_request).await;
+    let model_request = models_request();
+    let response = handle_proxy(State(Arc::clone(&running)), model_request).await;
     to_bytes(response.into_body(), usize::MAX).await.unwrap();
 
     let seen = upstream.state.seen.lock().unwrap();
@@ -530,6 +729,94 @@ async fn proxy_bearer_replaces_client_credentials_on_every_path() {
 }
 
 #[tokio::test]
+async fn tokenless_loopback_proxy_rejects_browser_origins_and_rebound_hosts() {
+    let upstream = spawn_upstream(true).await;
+    let state = Arc::new(base_state(
+        FakeVm::new(VmState::Running, false),
+        &upstream.url,
+        LifecycleState::Running,
+    ));
+    let mut origin_request = models_request();
+    origin_request.headers_mut().insert(
+        "origin",
+        HeaderValue::from_static("https://attacker.example"),
+    );
+    let mut cross_site_request = models_request();
+    cross_site_request
+        .headers_mut()
+        .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    let mut rebound_host_request = models_request();
+    rebound_host_request
+        .headers_mut()
+        .insert(header::HOST, HeaderValue::from_static("attacker.example"));
+
+    for request in [origin_request, cross_site_request, rebound_host_request] {
+        let response = handle_proxy(State(Arc::clone(&state)), request).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    assert!(upstream.state.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tokenless_loopback_proxy_allows_nonbrowser_local_requests() {
+    let upstream = spawn_upstream(true).await;
+    let state = Arc::new(base_state(
+        FakeVm::new(VmState::Running, false),
+        &upstream.url,
+        LifecycleState::Running,
+    ));
+    let mut request = models_request();
+    request
+        .headers_mut()
+        .insert("sec-fetch-site", HeaderValue::from_static("none"));
+
+    let response = handle_proxy(State(Arc::clone(&state)), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drain(response).await;
+}
+#[tokio::test]
+async fn tokenless_loopback_proxy_allows_ipv6_host() {
+    let upstream = spawn_upstream(true).await;
+    let state = Arc::new(base_state(
+        FakeVm::new(VmState::Running, false),
+        &upstream.url,
+        LifecycleState::Running,
+    ));
+    let mut request = models_request();
+    request
+        .headers_mut()
+        .insert(header::HOST, HeaderValue::from_static("[::1]"));
+
+    let response = handle_proxy(State(Arc::clone(&state)), request).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    drain(response).await;
+}
+
+#[tokio::test]
+async fn malformed_upstream_request_does_not_make_running_lifecycle_uncertain() {
+    let state = Arc::new(base_state(
+        FakeVm::new(VmState::Running, false),
+        "http://127.0.0.1:8000",
+        LifecycleState::Running,
+    ));
+    let request = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("*")
+        .header(header::HOST, "127.0.0.1")
+        .body(Body::empty())
+        .unwrap();
+
+    let response = handle_proxy(State(Arc::clone(&state)), request).await;
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(matches!(
+        &*state.lifecycle.lock().await,
+        LifecycleState::Running
+    ));
+}
+
+#[tokio::test]
 async fn status_endpoint_reports_without_waking_the_vm() {
     let upstream = spawn_upstream(false).await;
     let vm = FakeVm::new(VmState::Stopped, false);
@@ -539,7 +826,9 @@ async fn status_endpoint_reports_without_waking_the_vm() {
         LifecycleState::Stopped,
     ));
 
-    let response = handle_status(State(Arc::clone(&state)), HeaderMap::new()).await;
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+    let response = handle_status(State(Arc::clone(&state)), headers).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -596,6 +885,61 @@ async fn client_disconnect_during_the_cold_start_releases_the_request() {
     wait_for(|| vm.start_calls.load(Ordering::SeqCst) == 1).await;
 }
 
+async fn disconnect_during_cold_relay(body: &str, error_body: bool) {
+    let upstream = spawn_upstream(true).await;
+    let vm = FakeVm::new(VmState::Stopped, false);
+    let state = Arc::new(base_state(
+        Arc::clone(&vm),
+        &upstream.url,
+        LifecycleState::Stopped,
+    ));
+    let response = handle_proxy(State(Arc::clone(&state)), chat_request(body)).await;
+    let mut stream = event_stream(response);
+    next_chunk(&mut stream).await;
+
+    let started = if error_body {
+        &upstream.state.error_body_started
+    } else {
+        &upstream.state.headers_started
+    };
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("upstream did not reach the stalled await");
+
+    drop(stream);
+    let released = tokio::time::timeout(Duration::from_millis(300), async {
+        while state.in_flight.load(Ordering::SeqCst) != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    if error_body {
+        upstream.state.error_body_release.notify_one();
+    } else {
+        upstream.state.headers_release.notify_one();
+    }
+    assert!(released.is_ok(), "disconnect retained the in-flight guard");
+}
+
+#[tokio::test]
+async fn cold_stream_disconnect_cancels_upstream_header_wait() {
+    disconnect_during_cold_relay(
+        r#"{"model":"qwen4-35b","stream":true,"stall_before_headers":true}"#,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cold_stream_disconnect_cancels_upstream_error_body_wait() {
+    disconnect_during_cold_relay(
+        r#"{"model":"qwen4-35b","stream":true,"stall_error_body":true}"#,
+        true,
+    )
+    .await;
+}
+
 async fn probe_of(target_url: &str) -> Probe {
     let state = base_state(
         FakeVm::new(VmState::Running, false),
@@ -634,6 +978,24 @@ async fn probe_tells_a_booting_vm_from_a_loading_model() {
 }
 
 #[tokio::test]
+async fn configured_target_health_check_ignores_provider_public_ip_mismatch() {
+    let upstream = spawn_upstream(true).await;
+    let vm = FakeVm::new(VmState::Stopped, false);
+    *vm.public_ip.lock().await = Some("192.0.2.42".parse().unwrap());
+    let mut state = base_state(Arc::clone(&vm), &upstream.url, LifecycleState::Stopped);
+    state.cold_start_timeout = Duration::from_secs(1);
+    state.ux.poll_interval = Duration::from_millis(5);
+    let state = Arc::new(state);
+
+    let response = handle_proxy(State(Arc::clone(&state)), models_request()).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    drain(response).await;
+    assert!(upstream.state.health_calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(vm.start_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn completions_only_mode_keeps_other_requests_from_waking_the_vm() {
     let upstream = spawn_upstream(true).await;
     let vm = FakeVm::new(VmState::Stopped, false);
@@ -641,8 +1003,13 @@ async fn completions_only_mode_keeps_other_requests_from_waking_the_vm() {
     state.ux.wake_on_completions_only = true;
     let state = Arc::new(state);
 
+    let activity_before = state.last_activity_epoch.load(Ordering::Relaxed);
     let response = handle_proxy(State(Arc::clone(&state)), models_request()).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        state.last_activity_epoch.load(Ordering::Relaxed),
+        activity_before
+    );
     assert_eq!(vm.start_calls.load(Ordering::SeqCst), 0);
     assert_eq!(state.in_flight.load(Ordering::SeqCst), 0);
 
@@ -677,9 +1044,15 @@ async fn completions_only_mode_leaves_the_idle_clock_to_completions() {
         };
 
         age_the_clock();
+        let activity_before = state.last_activity_epoch.load(Ordering::Relaxed);
         let response = handle_proxy(State(Arc::clone(&state)), models_request()).await;
         assert_eq!(response.status(), StatusCode::OK);
         drain(response).await;
+        assert_eq!(
+            state.last_activity_epoch.load(Ordering::Relaxed) == activity_before,
+            completions_only,
+            "completions_only={completions_only}"
+        );
         assert_eq!(
             state.idle_secs() < 5,
             probe_refreshes,
@@ -727,4 +1100,78 @@ async fn periodic_probes_cannot_keep_an_idle_vm_powered_on() {
             "completions_only={completions_only}"
         );
     }
+}
+#[tokio::test]
+async fn noncompletion_request_does_not_block_idle_stop_in_completions_only_mode() {
+    let upstream = spawn_upstream(true).await;
+    let vm = FakeVm::new(VmState::Running, false);
+    let mut state = base_state(Arc::clone(&vm), &upstream.url, LifecycleState::Running);
+    state.idle_timeout = Duration::ZERO;
+    state.ux.wake_on_completions_only = true;
+    let state = Arc::new(state);
+    let request_state = Arc::clone(&state);
+    let request =
+        tokio::spawn(
+            async move { handle_proxy(State(request_state), stalled_models_request()).await },
+        );
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        upstream.state.headers_started.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.in_flight.load(Ordering::SeqCst), 1);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+    let stopped = tokio::time::timeout(Duration::from_millis(250), async {
+        while vm.stop_calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    assert!(
+        stopped.is_ok(),
+        "idle stop waited for a non-completion request"
+    );
+    assert_eq!(state.in_flight.load(Ordering::SeqCst), 1);
+    upstream.state.headers_release.notify_one();
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    drain(response).await;
+    wait_for(|| state.in_flight.load(Ordering::SeqCst) == 0).await;
+}
+#[tokio::test]
+async fn completion_request_still_blocks_idle_stop_in_completions_only_mode() {
+    let upstream = spawn_upstream(true).await;
+    let vm = FakeVm::new(VmState::Running, false);
+    let mut state = base_state(Arc::clone(&vm), &upstream.url, LifecycleState::Running);
+    state.idle_timeout = Duration::ZERO;
+    state.ux.wake_on_completions_only = true;
+    let state = Arc::new(state);
+    let request_state = Arc::clone(&state);
+    let request = tokio::spawn(async move {
+        handle_proxy(
+            State(request_state),
+            chat_request(r#"{"stream":false,"stall_before_headers":true}"#),
+        )
+        .await
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        upstream.state.headers_started.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.idle_stop_blockers.load(Ordering::SeqCst), 1);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(vm.stop_calls.load(Ordering::SeqCst), 0);
+
+    upstream.state.headers_release.notify_one();
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    drain(response).await;
+    wait_for(|| vm.stop_calls.load(Ordering::SeqCst) == 1).await;
 }

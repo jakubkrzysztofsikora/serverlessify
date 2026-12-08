@@ -44,7 +44,7 @@ The example uses plain HTTP. Keep both network hops private or protect them with
 
 ## Behavior
 
-- Streaming `POST /v1/chat/completions` and `/v1/completions` receive progress events while the VM starts.
+- Cold `POST /v1/chat/completions` streams emit progress to keep client watchdogs alive. Legacy `/v1/completions` waits silently, then relays upstream SSE.
 
 - Other requests wait for readiness and keep the upstream HTTP status.
 
@@ -52,7 +52,9 @@ The example uses plain HTTP. Keep both network hops private or protect them with
 
 - `--wake-on-completions-only` lets only `POST …/chat/completions` and `…/completions` start a stopped VM or reset the idle timer. Other requests get `503` while the VM is off; while it runs they are forwarded but never extend its life, so a periodic probe cannot keep a paid VM on.
 
-- `--upstream-bearer` replaces the client `Authorization` header. The proxy token remains required when configured.
+- `--proxy-token` protects proxied routes and `GET /_serverlessify/status`; `POST /_serverlessify/register` uses `--admin-token`.
+- Without a proxy token, the proxy binds only to loopback addresses. Requests also need a loopback or `localhost` `Host`, no `Origin`, and absent or `none` `Sec-Fetch-Site`.
+- `--upstream-bearer` replaces the client `Authorization` header.
 
 Scaleway's guest state `stopped in place` still incurs compute charges. The proxy uses API `poweroff` to release compute; storage and reserved IP charges may remain.
 
