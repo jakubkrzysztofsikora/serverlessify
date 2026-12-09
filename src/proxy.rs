@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::budget::{DailyBudget, LIMIT_REFUSAL_PREFIX};
 use crate::cloud::{CloudError, CloudProvider, VmState};
@@ -43,6 +43,10 @@ pub struct ProxyConfig {
     pub fallback_url: Option<String>,
     pub fallback_bearer: Option<String>,
     pub fallback_model: Option<String>,
+    /// Seconds between keep-alive pings to recently used fallbacks; 0 disables them.
+    pub fallback_keepalive_secs: u64,
+    /// Seconds a fallback stays keep-alive after its last client request.
+    pub fallback_keepalive_idle_secs: u64,
     pub provider: Arc<dyn CloudProvider>,
 }
 
@@ -71,6 +75,10 @@ struct AppState {
     ready_notify: Notify,
     ux: ColdStartUx,
     budget: DailyBudget,
+    /// Last epoch second each fallback served or reported a retryable answer (0 = never).
+    fallback_last_used: Vec<AtomicU64>,
+    /// How long a used fallback keeps receiving keep-alive pings.
+    fallback_keepalive_idle: Duration,
 }
 
 struct Fallback {
@@ -85,7 +93,8 @@ struct ColdStartUx {
     status_interval: Duration,
     poll_interval: Duration,
     wake_on_completions_only: bool,
-    fallback: Option<Fallback>,
+    /// Ordered fallbacks tried left-to-right until one succeeds.
+    fallbacks: Vec<Fallback>,
     progress: StdMutex<ColdStartProgress>,
 }
 
@@ -96,10 +105,15 @@ impl Default for ColdStartUx {
             status_interval: Duration::from_secs(10),
             poll_interval: Duration::from_secs(2),
             wake_on_completions_only: false,
-            fallback: None,
+            fallbacks: Vec::new(),
             progress: StdMutex::new(ColdStartProgress::default()),
         }
     }
+}
+
+struct FallbackAttempt {
+    index: usize,
+    result: Result<reqwest::Response, reqwest::Error>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,42 +539,41 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
                 "The upstream bearer token is not a valid header value",
             )
         })?;
-    let fallback = match cfg.fallback_url.filter(|url| !url.is_empty()) {
-        Some(url) => {
-            if let Err(message) = validate_target_url(&url) {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
-            }
-            let auth = cfg
-                .fallback_bearer
-                .filter(|token| !token.is_empty())
-                .map(|token| {
-                    HeaderValue::from_str(&format!("Bearer {token}")).map(|mut value| {
-                        value.set_sensitive(true);
-                        value
-                    })
-                })
-                .transpose()
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "The fallback bearer token is not a valid header value",
-                    )
-                })?;
-            info!(fallback = %url, "Fallback upstream configured");
-            Some(Fallback {
-                url,
-                auth,
-                model: cfg.fallback_model.filter(|model| !model.is_empty()),
-                redirect_delay: Duration::from_secs(150),
+    let auth = cfg
+        .fallback_bearer
+        .filter(|token| !token.is_empty())
+        .map(|token| {
+            HeaderValue::from_str(&format!("Bearer {token}")).map(|mut value| {
+                value.set_sensitive(true);
+                value
             })
+        })
+        .transpose()
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "The fallback bearer token is not a valid header value",
+            )
+        })?;
+    let model = cfg.fallback_model.filter(|model| !model.is_empty());
+    let mut fallbacks = Vec::new();
+    for url in split_fallback_urls(cfg.fallback_url.as_deref()) {
+        if let Err(message) = validate_target_url(&url) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
         }
-        None => None,
-    };
+        info!(fallback = %url, index = fallbacks.len(), "Fallback upstream configured");
+        fallbacks.push(Fallback {
+            url,
+            auth: auth.clone(),
+            model: model.clone(),
+            redirect_delay: Duration::from_secs(150),
+        });
+    }
     let ux = ColdStartUx {
         upstream_auth,
         status_interval: Duration::from_secs(cfg.status_interval_secs.max(1)),
         wake_on_completions_only: cfg.wake_on_completions_only,
-        fallback,
+        fallbacks,
         ..ColdStartUx::default()
     };
 
@@ -573,6 +586,10 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         initial_vm_state,
         VmState::Stopped | VmState::StoppedAllocated
     ));
+    let fallback_keepalive = Duration::from_secs(cfg.fallback_keepalive_secs.max(1));
+    let fallback_keepalive_idle = Duration::from_secs(cfg.fallback_keepalive_idle_secs);
+    let fallback_keepalive_enabled = cfg.fallback_keepalive_secs > 0;
+    let fallback_count = ux.fallbacks.len();
     let state = Arc::new(AppState {
         provider: cfg.provider,
         target_url: RwLock::new(cfg.target_url),
@@ -596,9 +613,19 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         ready_notify: Notify::new(),
         ux,
         budget,
+        fallback_last_used: (0..fallback_count).map(|_| AtomicU64::new(0)).collect(),
+        fallback_keepalive_idle,
     });
 
     spawn_idle_watcher(Arc::clone(&state), Duration::from_secs(15));
+    if fallback_keepalive_enabled && fallback_count > 0 {
+        info!(
+            interval_secs = fallback_keepalive.as_secs(),
+            idle_secs = fallback_keepalive_idle.as_secs(),
+            "Fallback keep-alive enabled"
+        );
+        spawn_fallback_keepalive(Arc::clone(&state), fallback_keepalive);
+    }
 
     let app = Router::new()
         .route("/_serverlessify/register", post(handle_register))
@@ -729,6 +756,56 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                     if let Some(err) = stop_error {
                         error!(error = %err, "Idle-stop operation failed");
                     }
+                }
+            }
+        }
+    });
+}
+
+/// A used fallback stays warm only for the idle window after its last request.
+fn keepalive_due(last_used: u64, now: u64, idle: Duration) -> bool {
+    last_used != 0 && now.saturating_sub(last_used) < idle.as_secs()
+}
+
+/// Pings fallbacks that recently served a client so a serverless upstream (Modal, Lambda) never
+/// scales to zero between requests. Pings stop on their own once each fallback's idle window lapses,
+/// so an unused deployment still turns off.
+fn spawn_fallback_keepalive(state: Arc<AppState>, interval: Duration) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            let now = AppState::now_epoch();
+            let due: Vec<usize> = (0..state.ux.fallbacks.len())
+                .filter(|index| {
+                    keepalive_due(
+                        state.fallback_last_used[*index].load(Ordering::Relaxed),
+                        now,
+                        state.fallback_keepalive_idle,
+                    )
+                })
+                .collect();
+            for index in due {
+                let fallback = &state.ux.fallbacks[index];
+                let url = format!("{}/health", fallback.url.trim_end_matches('/'));
+                let mut request = state.http_client.get(&url).timeout(Duration::from_secs(25));
+                if let Some(auth) = &fallback.auth {
+                    request = request.header(header::AUTHORIZATION, auth.clone());
+                }
+                match request.send().await {
+                    Ok(response) => debug!(
+                        fallback = %fallback.url,
+                        index,
+                        status = %response.status(),
+                        "Fallback keep-alive"
+                    ),
+                    Err(error) => debug!(
+                        fallback = %fallback.url,
+                        index,
+                        %error,
+                        "Fallback keep-alive failed"
+                    ),
                 }
             }
         }
@@ -1011,14 +1088,70 @@ impl AppState {
         })
     }
 
-    /// Sends a completion to the fallback upstream; `None` when no fallback is configured. The
-    /// client's own credentials and the VM bearer are never forwarded.
-    async fn send_fallback(
+    /// Records that a fallback just served or answered, so keep-alive pings follow it.
+    fn mark_fallback_used(&self, index: usize) {
+        if let Some(slot) = self.fallback_last_used.get(index) {
+            slot.store(AppState::now_epoch(), Ordering::Relaxed);
+        }
+    }
+
+    /// Sends a completion through the ordered fallback chain; `None` when none are configured.
+    /// Transport failures and non-success statuses advance to the next entry. The client's own
+    /// credentials and the VM bearer are never forwarded.
+    async fn send_fallback(&self, parts: &Parts, body: &Bytes) -> Option<FallbackAttempt> {
+        if self.ux.fallbacks.is_empty() {
+            return None;
+        }
+        let mut last: Option<FallbackAttempt> = None;
+        for (index, fallback) in self.ux.fallbacks.iter().enumerate() {
+            let attempt = self.send_one_fallback(fallback, parts, body).await;
+            match &attempt {
+                Ok(response) if response.status().is_success() => {
+                    self.mark_fallback_used(index);
+                    return Some(FallbackAttempt {
+                        index,
+                        result: attempt,
+                    });
+                }
+                Ok(response) => {
+                    if response.status().is_redirection() || response.status().is_server_error() {
+                        // Asleep or mid-boot: keep it warm for the next request.
+                        self.mark_fallback_used(index);
+                    }
+                    warn!(
+                        fallback = %fallback.url,
+                        index,
+                        status = %response.status(),
+                        "Fallback upstream failed; trying next"
+                    );
+                    last = Some(FallbackAttempt {
+                        index,
+                        result: attempt,
+                    });
+                }
+                Err(error) => {
+                    warn!(
+                        fallback = %fallback.url,
+                        index,
+                        %error,
+                        "Fallback request failed; trying next"
+                    );
+                    last = Some(FallbackAttempt {
+                        index,
+                        result: attempt,
+                    });
+                }
+            }
+        }
+        last
+    }
+
+    async fn send_one_fallback(
         &self,
+        fallback: &Fallback,
         parts: &Parts,
         body: &Bytes,
-    ) -> Option<Result<reqwest::Response, reqwest::Error>> {
-        let fallback = self.ux.fallback.as_ref()?;
+    ) -> Result<reqwest::Response, reqwest::Error> {
         let path = parts
             .uri
             .path_and_query()
@@ -1057,7 +1190,7 @@ impl AppState {
                     ) =>
                 {
                     if started.elapsed() >= Duration::from_secs(900) {
-                        return Some(Ok(response));
+                        return Ok(response);
                     }
                     let Some(location) = response
                         .headers()
@@ -1065,20 +1198,20 @@ impl AppState {
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_owned)
                     else {
-                        return Some(Ok(response));
+                        return Ok(response);
                     };
                     let Ok(base) = reqwest::Url::parse(&url) else {
-                        return Some(Ok(response));
+                        return Ok(response);
                     };
                     let Ok(next) = base.join(&location) else {
-                        return Some(Ok(response));
+                        return Ok(response);
                     };
                     url = next.to_string();
                     method = reqwest::Method::GET;
                     include_body = false;
                     tokio::time::sleep(fallback.redirect_delay).await;
                 }
-                other => return Some(other),
+                other => return other,
             }
         }
     }
@@ -1116,6 +1249,15 @@ fn with_model(body: &Bytes, model: &str) -> Bytes {
     }
 }
 
+fn split_fallback_urls(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 async fn forward_fallback(
     state: &Arc<AppState>,
     guard: InFlightGuard,
@@ -1123,9 +1265,13 @@ async fn forward_fallback(
     body: &Bytes,
     reason: &str,
 ) -> Option<Response> {
-    let result = state.send_fallback(parts, body).await?;
-    warn!(reason, "VM unavailable; answering from fallback");
-    let resp = match result {
+    let attempt = state.send_fallback(parts, body).await?;
+    warn!(
+        reason,
+        index = attempt.index,
+        "VM unavailable; answering from fallback"
+    );
+    let resp = match attempt.result {
         Ok(resp) => resp,
         Err(error) => {
             warn!(%error, "Fallback request failed");
@@ -1136,7 +1282,8 @@ async fn forward_fallback(
     strip_hop_by_hop(&mut headers);
     let mut builder = Response::builder()
         .status(resp.status())
-        .header("x-serverlessify-fallback", "1");
+        .header("x-serverlessify-fallback", "1")
+        .header("x-serverlessify-fallback-index", attempt.index.to_string());
     for (key, value) in &headers {
         builder = builder.header(key, value);
     }
@@ -1155,10 +1302,14 @@ async fn relay_fallback(
     model: &str,
     seq: u64,
     reason: &str,
-    result: Result<reqwest::Response, reqwest::Error>,
+    attempt: FallbackAttempt,
     tx: &mpsc::Sender<Bytes>,
 ) {
-    warn!(reason, "VM unavailable; answering from fallback");
+    warn!(
+        reason,
+        index = attempt.index,
+        "VM unavailable; answering from fallback"
+    );
     let note = format!("{reason}. Answering from the fallback model.\n\n");
     if tx
         .send(sse::status_chunk(id, model, seq, &note))
@@ -1167,7 +1318,7 @@ async fn relay_fallback(
     {
         return;
     }
-    let resp = match result {
+    let resp = match attempt.result {
         Ok(resp) if resp.status().is_success() => resp,
         Ok(resp) => {
             let status = resp.status().as_u16();
@@ -1389,8 +1540,8 @@ async fn relay_after_cold_start(
 
     if let Err(err) = woke {
         if fallback_eligible(&err) {
-            if let Some(result) = state.send_fallback(parts, &body).await {
-                relay_fallback(&id, model, seq, &err, result, &tx).await;
+            if let Some(attempt) = state.send_fallback(parts, &body).await {
+                relay_fallback(&id, model, seq, &err, attempt, &tx).await;
                 return;
             }
         }

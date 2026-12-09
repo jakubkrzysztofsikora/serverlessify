@@ -23,7 +23,9 @@ done
 
 The proxy listens on `127.0.0.1:8130`. `run-qwen4-proxy.sh` reads the vLLM key from `qwen4.env` and the Scaleway key from `scw config get secret-key` at start and stores neither. It sets a 900 s idle timeout, a 900 s cold-start limit, a 10 s status interval, `--wake-on-completions-only`, and the default 2 h daily limit (`SERVERLESSIFY_DAILY_LIMIT_HOURS` overrides, usage kept in `~/.config/serverlessify/qwen4-daily.json`).
 
-Fallback: when Scaleway reports the GPU out of stock or the daily limit is reached, completions go directly to the deployed Qwen4 Modal app `https://east-empire-company--qwen4-modal-vllm-serve.us-east.modal.run` as model `qwen4-35b`. The source is `~/Repos/personal/modal-llm-serve/serve_qwen4.py`; no Kaggle or Qwen3.6 fallback is used.
+Fallback chain (ordered): when Scaleway reports the GPU out of stock or the daily limit is reached, completions go to the abliterated BF16 Modal app `https://circit-io--qwen4-abliterated-vllm-serve.us-east.modal.run` (`serve_qwen4_abliterated.py` on profile `circit-io`), model `qwen4-35b`. Non-2xx / transport failure advances to the next entry; responses include `x-serverlessify-fallback-index`. The stock FP8 `https://east-empire-company--qwen4-modal-vllm-serve[.us-east].modal.run` returned 404 on 2026-12-09, so it is not in the default chain; set `SERVERLESSIFY_FALLBACK_URL` to re-add it once its deployment is fixed.
+
+Modal scales a container to zero 60 s after its last request, and a cold boot outlasts the edge request timeout. `SERVERLESSIFY_FALLBACK_KEEPALIVE_SECS` (default here 45) pings `<fallback>/health` for every fallback that served a request within the last `SERVERLESSIFY_FALLBACK_KEEPALIVE_IDLE_SECS` (default 900), so a working session keeps it warm and an unused one still turns off. Keep-alive traffic bills GPU time for that window.
 
 Point a client at `http://127.0.0.1:8130/v1` with no credentials; the proxy adds the bearer. For omp, add this to `~/.omp/agent/models.yml`:
 
@@ -61,3 +63,4 @@ Status lines arrive as the model's thinking, so omp's stream watchdogs see an ev
 ## Network: tailnet only
 
 The security group has no inbound allow rules and `provision.py` removes any it finds. The VM joins the tailnet at boot from cloud-init using `TAILSCALE_AUTHKEY` (written 0600, shredded after `tailscale up`), and `provision.py` records its `100.x` address as `tailnet_ip` (the proxy target) in `qwen4-resources.json`, separate from the unreachable `public_ip`. If the VM never joins, it exits non-zero and leaves the file unchanged; `--no-start` preserves the existing `tailnet_ip`. Reach the VM over the tailnet only. Inference stays bearer-protected; vLLM's `/health`, `/metrics`, `/version` and `/load` are unauthenticated and rely on the tailnet boundary. Never reopen public ports.
+

@@ -112,18 +112,35 @@ enum Commands {
         #[arg(long, env = "SERVERLESSIFY_DAILY_STATE_FILE")]
         daily_state_file: Option<PathBuf>,
 
-        /// OpenAI-compatible base URL that answers completions while the VM cannot start
-        /// (out of stock) or the daily limit is reached
+        /// Comma-separated OpenAI-compatible base URLs tried in order while the VM cannot start
+        /// (out of stock) or the daily limit is reached; each failure advances to the next
         #[arg(long, env = "SERVERLESSIFY_FALLBACK_URL")]
         fallback_url: Option<String>,
 
-        /// Bearer token sent to the fallback URL
+        /// Bearer token sent to every fallback URL
         #[arg(long, env = "SERVERLESSIFY_FALLBACK_BEARER", hide_env_values = true)]
         fallback_bearer: Option<String>,
 
-        /// Model name substituted into fallback requests
+        /// Model name substituted into every fallback request
         #[arg(long, env = "SERVERLESSIFY_FALLBACK_MODEL")]
         fallback_model: Option<String>,
+
+        /// Seconds between keep-alive pings to recently used fallbacks; 0 disables them.
+        /// Keeps a serverless upstream (Modal, Lambda) from scaling to zero between requests.
+        #[arg(
+            long,
+            default_value_t = 0,
+            env = "SERVERLESSIFY_FALLBACK_KEEPALIVE_SECS"
+        )]
+        fallback_keepalive_secs: u64,
+
+        /// Seconds a fallback keeps receiving keep-alive pings after its last client request.
+        #[arg(
+            long,
+            default_value_t = 900,
+            env = "SERVERLESSIFY_FALLBACK_KEEPALIVE_IDLE_SECS"
+        )]
+        fallback_keepalive_idle_secs: u64,
 
         // --- Azure Settings ---
         #[arg(long, env = "AZURE_TENANT_ID")]
@@ -193,6 +210,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             fallback_url,
             fallback_bearer,
             fallback_model,
+            fallback_keepalive_secs,
+            fallback_keepalive_idle_secs,
             azure_tenant_id,
             azure_client_id,
             azure_client_secret,
@@ -244,6 +263,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fallback_url,
                 fallback_bearer,
                 fallback_model,
+                fallback_keepalive_secs,
+                fallback_keepalive_idle_secs,
                 provider: cloud_provider,
             })
             .await?;

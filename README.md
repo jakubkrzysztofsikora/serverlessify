@@ -54,9 +54,10 @@ The example uses plain HTTP. Keep both network hops private or protect them with
 
 - `--daily-limit-hours` (default `2`, `0` disables) caps how long the VM may be on per UTC day. Billed time counts from an accepted power-on until the VM is confirmed stopped. At the limit the proxy stops a running VM, even with requests in flight, and answers `503 Daily VM limit of 2h00m reached…` until `00:00 UTC`. `--daily-state-file` keeps the day's usage across proxy restarts; without it a restart resets the count. `GET /_serverlessify/status` reports `daily_limit_secs`, `daily_used_secs` and `daily_remaining_secs`.
 
-- `--fallback-url` (env `SERVERLESSIFY_FALLBACK_URL`) sends completions to another OpenAI-compatible endpoint when the VM cannot be used: the provider reports `out_of_stock` on power-on, or the daily limit is reached. `--fallback-model` replaces the request's `model`; `--fallback-bearer` is the only credential sent (the client's key and the VM bearer are never forwarded). The sender follows Modal 303/307/308 attempt redirects for up to 900 seconds, then relays the ready response. Streaming clients first get a status note, then the fallback's stream. Fallback answers carry `x-serverlessify-fallback: 1`. Other failures (health timeout, API errors) are not rerouted.
+- `--fallback-url` (env `SERVERLESSIFY_FALLBACK_URL`) is a comma-separated ordered chain of OpenAI-compatible base URLs used when the VM cannot be used: the provider reports `out_of_stock` on power-on, or the daily limit is reached. Each entry is tried left-to-right; transport failures and non-2xx responses advance to the next. `--fallback-model` replaces the request's `model` on every entry; `--fallback-bearer` is the only credential sent (the client's key and the VM bearer are never forwarded). The sender follows Modal 303/307/308 attempt redirects for up to 900 seconds per entry, then relays the ready response. Streaming clients first get a status note, then the fallback's stream. Fallback answers carry `x-serverlessify-fallback: 1` and `x-serverlessify-fallback-index` (0-based). Other failures (health timeout, API errors) are not rerouted.
 
 - `--proxy-token` protects proxied routes and `GET /_serverlessify/status`; `POST /_serverlessify/register` uses `--admin-token`.
+- `--fallback-keepalive-secs` (default `0`, disabled) pings `<entry>/health` every N seconds for each fallback that served a request within the last `--fallback-keepalive-idle-secs` (default `900`). A serverless upstream such as Modal scales to zero 60 s after its last request and cold boots past the edge timeout, so this keeps a used fallback warm and lets it turn off again once the idle window lapses. Keep-alive traffic bills the upstream's runtime.
 - Without a proxy token, the proxy binds only to loopback addresses. Requests also need a loopback or `localhost` `Host`, no `Origin`, and absent or `none` `Sec-Fetch-Site`.
 - `--upstream-bearer` replaces the client `Authorization` header.
 
@@ -76,3 +77,4 @@ cargo test
 ```
 
 MIT license. See [LICENSE](LICENSE).
+

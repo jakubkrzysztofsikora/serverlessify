@@ -169,6 +169,8 @@ fn test_state_with_proxy_token(
         ready_notify: Notify::new(),
         ux: ColdStartUx::default(),
         budget: DailyBudget::disabled(),
+        fallback_last_used: Vec::new(),
+        fallback_keepalive_idle: Duration::from_secs(900),
     })
 }
 
@@ -1269,6 +1271,8 @@ async fn invalid_target_url_is_rejected_before_provider_lookup() {
         fallback_url: None,
         fallback_bearer: None,
         fallback_model: None,
+        fallback_keepalive_secs: 0,
+        fallback_keepalive_idle_secs: 900,
         provider: provider.clone(),
     })
     .await;
@@ -1433,13 +1437,24 @@ fn fallback_state(
     fallback_url: &str,
     used_secs: u64,
 ) -> Arc<AppState> {
+    fallback_chain_state(provider, &[fallback_url], used_secs)
+}
+
+fn fallback_chain_state(
+    provider: Arc<TestProvider>,
+    fallback_urls: &[&str],
+    used_secs: u64,
+) -> Arc<AppState> {
     let mut state = state_with_budget(provider, LifecycleState::Stopped, used_secs);
-    Arc::get_mut(&mut state).unwrap().ux.fallback = Some(super::Fallback {
-        url: fallback_url.to_owned(),
-        auth: Some("Bearer fallback-key".parse().unwrap()),
-        model: Some("fallback-model".to_owned()),
-        redirect_delay: Duration::from_millis(1),
-    });
+    Arc::get_mut(&mut state).unwrap().ux.fallbacks = fallback_urls
+        .iter()
+        .map(|url| super::Fallback {
+            url: (*url).to_owned(),
+            auth: Some("Bearer fallback-key".parse().unwrap()),
+            model: Some("fallback-model".to_owned()),
+            redirect_delay: Duration::from_millis(1),
+        })
+        .collect();
     state
 }
 
@@ -1493,12 +1508,12 @@ async fn out_of_stock_follows_redirecting_modal_style_fallback_to_ready_response
     let mut provider = TestProvider::new(VmState::Stopped, false, false);
     provider.out_of_stock = true;
     let mut state = state_with_budget(Arc::new(provider), LifecycleState::Stopped, 0);
-    Arc::get_mut(&mut state).unwrap().ux.fallback = Some(super::Fallback {
+    Arc::get_mut(&mut state).unwrap().ux.fallbacks = vec![super::Fallback {
         url: fallback_url,
         auth: None,
         model: Some("qwen4-35b".to_owned()),
         redirect_delay: Duration::from_millis(1),
-    });
+    }];
 
     let response = handle_proxy(
         State(state),
@@ -1631,4 +1646,153 @@ async fn without_a_fallback_out_of_stock_still_reports_the_outage() {
     let response = handle_proxy(State(state), chat_request(r#"{"model":"x"}"#)).await;
 
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+async fn start_status_fallback(status: StatusCode, body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new().fallback(any(move || async move {
+        (status, body).into_response()
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (
+        url,
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }),
+    )
+}
+
+#[tokio::test]
+async fn fallback_chain_advances_past_a_failing_upstream_to_the_next() {
+    let (bad_url, bad_task) = start_status_fallback(StatusCode::PAYMENT_REQUIRED, "spend capped").await;
+    let (good_url, good_task) = start_echo_fallback().await;
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.out_of_stock = true;
+    let state = fallback_chain_state(Arc::new(provider), &[&bad_url, &good_url], 0);
+
+    let response = handle_proxy(
+        State(state),
+        chat_request(r#"{"model":"qwen4-35b","messages":[]}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-serverlessify-fallback"], "1");
+    assert_eq!(response.headers()["x-serverlessify-fallback-index"], "1");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(echoed["auth"], "Bearer fallback-key");
+    bad_task.abort();
+    good_task.abort();
+}
+
+#[tokio::test]
+async fn fallback_chain_uses_the_first_successful_upstream() {
+    let (first_url, first_task) = start_echo_fallback().await;
+    let (second_url, second_task) =
+        start_status_fallback(StatusCode::OK, r#"{"auth":"should-not-see"}"#).await;
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.out_of_stock = true;
+    let state = fallback_chain_state(Arc::new(provider), &[&first_url, &second_url], 0);
+
+    let response = handle_proxy(
+        State(state),
+        chat_request(r#"{"model":"qwen4-35b","messages":[]}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-serverlessify-fallback-index"], "0");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let echoed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(echoed["auth"], "Bearer fallback-key");
+    first_task.abort();
+    second_task.abort();
+}
+
+#[test]
+fn split_fallback_urls_keeps_order_and_drops_blanks() {
+    assert_eq!(
+        super::split_fallback_urls(Some(" https://a , ,https://b ")),
+        vec!["https://a".to_owned(), "https://b".to_owned()]
+    );
+    assert!(super::split_fallback_urls(None).is_empty());
+}
+
+#[test]
+fn keepalive_window_follows_the_last_use() {
+    let idle = Duration::from_secs(900);
+    assert!(!super::keepalive_due(0, 1_000, idle));
+    assert!(super::keepalive_due(1_000, 1_000, idle));
+    assert!(super::keepalive_due(1_000, 1_899, idle));
+    assert!(!super::keepalive_due(1_000, 1_900, idle));
+    // Clock skew must not cut a warm fallback off early.
+    assert!(super::keepalive_due(1_000, 999, idle));
+}
+
+async fn start_health_counter() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let app = Router::new().route(
+        "/health",
+        get(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                "ok"
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    (
+        url,
+        hits,
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        }),
+    )
+}
+
+#[tokio::test]
+async fn keepalive_pings_a_used_fallback_until_the_idle_window_lapses() {
+    let (url, hits, task) = start_health_counter().await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let mut state = fallback_chain_state(provider, &[&url], 0);
+    {
+        let state = Arc::get_mut(&mut state).unwrap();
+        state.fallback_keepalive_idle = Duration::from_secs(2);
+        state.fallback_last_used = vec![AtomicU64::new(AppState::now_epoch())];
+    }
+    super::spawn_fallback_keepalive(Arc::clone(&state), Duration::from_millis(50));
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let while_warm = hits.load(Ordering::SeqCst);
+    assert!(while_warm > 0, "expected keep-alive pings while warm");
+
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    let settled = hits.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let after_idle = hits.load(Ordering::SeqCst);
+    assert!(
+        after_idle <= settled + 1,
+        "pings must stop once idle: {settled} -> {after_idle}"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn keepalive_never_pings_an_unused_fallback() {
+    let (url, hits, task) = start_health_counter().await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let state = fallback_chain_state(provider, &[&url], 0);
+    super::spawn_fallback_keepalive(Arc::clone(&state), Duration::from_millis(20));
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    task.abort();
 }

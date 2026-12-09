@@ -23,10 +23,18 @@ export SERVERLESSIFY_STATUS_INTERVAL_SECS=10
 export SERVERLESSIFY_DAILY_STATE_FILE="${SERVERLESSIFY_DAILY_STATE_FILE:-$HOME/.config/serverlessify/qwen4-daily.json}"
 export SERVERLESSIFY_WAKE_ON_COMPLETIONS_ONLY=true
 export SERVERLESSIFY_UPSTREAM_BEARER="$QWEN4_VLLM_API_KEY"
-export SERVERLESSIFY_FALLBACK_URL="${SERVERLESSIFY_FALLBACK_URL:-https://east-empire-company--qwen4-modal-vllm-serve.us-east.modal.run}"
+# Ordered chain: abliterated BF16 (circit-io). The stock FP8 east-empire URL 404s since
+# 2026-12-09, so it is left out until that deployment is fixed.
+# Comma-separated; proxy advances on transport/non-2xx. Shared bearer/model for every entry.
+export SERVERLESSIFY_FALLBACK_URL="${SERVERLESSIFY_FALLBACK_URL:-https://circit-io--qwen4-abliterated-vllm-serve.us-east.modal.run}"
 export SERVERLESSIFY_FALLBACK_MODEL="${SERVERLESSIFY_FALLBACK_MODEL:-qwen4-35b}"
 export SERVERLESSIFY_FALLBACK_BEARER="${QWEN4_FALLBACK_BEARER:-}"
+# Modal scales to zero 60 s after its last request and cold boots past the edge timeout.
+# Keep a used fallback warm with /health pings for 15 min after its last client request.
+export SERVERLESSIFY_FALLBACK_KEEPALIVE_SECS="${SERVERLESSIFY_FALLBACK_KEEPALIVE_SECS:-45}"
+export SERVERLESSIFY_FALLBACK_KEEPALIVE_IDLE_SECS="${SERVERLESSIFY_FALLBACK_KEEPALIVE_IDLE_SECS:-900}"
 unset QWEN4_VLLM_API_KEY
 unset QWEN4_FALLBACK_BEARER
 
 exec "$BIN" proxy
+
