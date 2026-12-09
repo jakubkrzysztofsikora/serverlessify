@@ -75,8 +75,6 @@ struct AppState {
     ready_notify: Notify,
     ux: ColdStartUx,
     budget: DailyBudget,
-    /// Last epoch second each fallback served or reported a retryable answer (0 = never).
-    fallback_last_used: Vec<AtomicU64>,
     /// How long a used fallback keeps receiving keep-alive pings.
     fallback_keepalive_idle: Duration,
 }
@@ -86,6 +84,8 @@ struct Fallback {
     auth: Option<HeaderValue>,
     model: Option<String>,
     redirect_delay: Duration,
+    /// Last epoch second this fallback served a response (0 = never).
+    last_used: AtomicU64,
 }
 
 struct ColdStartUx {
@@ -567,6 +567,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
             auth: auth.clone(),
             model: model.clone(),
             redirect_delay: Duration::from_secs(150),
+            last_used: AtomicU64::new(0),
         });
     }
     let ux = ColdStartUx {
@@ -613,7 +614,6 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         ready_notify: Notify::new(),
         ux,
         budget,
-        fallback_last_used: (0..fallback_count).map(|_| AtomicU64::new(0)).collect(),
         fallback_keepalive_idle,
     });
 
@@ -780,7 +780,9 @@ fn spawn_fallback_keepalive(state: Arc<AppState>, interval: Duration) {
             let due: Vec<usize> = (0..state.ux.fallbacks.len())
                 .filter(|index| {
                     keepalive_due(
-                        state.fallback_last_used[*index].load(Ordering::Relaxed),
+                        state.ux.fallbacks[*index]
+                            .last_used
+                            .load(Ordering::Relaxed),
                         now,
                         state.fallback_keepalive_idle,
                     )
@@ -1088,10 +1090,12 @@ impl AppState {
         })
     }
 
-    /// Records that a fallback just served or answered, so keep-alive pings follow it.
+    /// Records that a fallback served a response, so keep-alive pings follow it.
     fn mark_fallback_used(&self, index: usize) {
-        if let Some(slot) = self.fallback_last_used.get(index) {
-            slot.store(AppState::now_epoch(), Ordering::Relaxed);
+        if let Some(fallback) = self.ux.fallbacks.get(index) {
+            fallback
+                .last_used
+                .store(AppState::now_epoch(), Ordering::Relaxed);
         }
     }
 
@@ -1114,10 +1118,9 @@ impl AppState {
                     });
                 }
                 Ok(response) => {
-                    if response.status().is_redirection() || response.status().is_server_error() {
-                        // Asleep or mid-boot: keep it warm for the next request.
-                        self.mark_fallback_used(index);
-                    }
+                    // Only a served response proves the fallback is worth keeping warm; a 5xx
+                    // (boot killed, OOM) must not start 15 minutes of wake pings that never
+                    // serve a client.
                     warn!(
                         fallback = %fallback.url,
                         index,

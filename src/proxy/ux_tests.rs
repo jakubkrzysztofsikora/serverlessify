@@ -313,7 +313,6 @@ fn base_state(vm: Arc<FakeVm>, target_url: &str, lifecycle: LifecycleState) -> A
             ..ColdStartUx::default()
         },
         budget: DailyBudget::disabled(),
-        fallback_last_used: Vec::new(),
         fallback_keepalive_idle: Duration::from_secs(900),
     }
 }

@@ -169,7 +169,6 @@ fn test_state_with_proxy_token(
         ready_notify: Notify::new(),
         ux: ColdStartUx::default(),
         budget: DailyBudget::disabled(),
-        fallback_last_used: Vec::new(),
         fallback_keepalive_idle: Duration::from_secs(900),
     })
 }
@@ -1453,6 +1452,7 @@ fn fallback_chain_state(
             auth: Some("Bearer fallback-key".parse().unwrap()),
             model: Some("fallback-model".to_owned()),
             redirect_delay: Duration::from_millis(1),
+            last_used: AtomicU64::new(0),
         })
         .collect();
     state
@@ -1513,6 +1513,7 @@ async fn out_of_stock_follows_redirecting_modal_style_fallback_to_ready_response
         auth: None,
         model: Some("qwen4-35b".to_owned()),
         redirect_delay: Duration::from_millis(1),
+        last_used: AtomicU64::new(0),
     }];
 
     let response = handle_proxy(
@@ -1766,7 +1767,9 @@ async fn keepalive_pings_a_used_fallback_until_the_idle_window_lapses() {
     {
         let state = Arc::get_mut(&mut state).unwrap();
         state.fallback_keepalive_idle = Duration::from_secs(2);
-        state.fallback_last_used = vec![AtomicU64::new(AppState::now_epoch())];
+        state.ux.fallbacks[0]
+            .last_used
+            .store(AppState::now_epoch(), Ordering::SeqCst);
     }
     super::spawn_fallback_keepalive(Arc::clone(&state), Duration::from_millis(50));
 
@@ -1794,5 +1797,49 @@ async fn keepalive_never_pings_an_unused_fallback() {
 
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn served_fallback_arms_keepalive() {
+    let (fallback_url, task) = start_echo_fallback().await;
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.out_of_stock = true;
+    let state = fallback_chain_state(Arc::new(provider), &[&fallback_url], 0);
+
+    let response = handle_proxy(
+        State(Arc::clone(&state)),
+        chat_request(r#"{"model":"qwen4-35b","messages":[]}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_ne!(
+        state.ux.fallbacks[0].last_used.load(Ordering::SeqCst),
+        0
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn failed_fallback_is_not_kept_warm() {
+    let (fallback_url, task) =
+        start_status_fallback(StatusCode::INTERNAL_SERVER_ERROR, "boom").await;
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.out_of_stock = true;
+    let state = fallback_chain_state(Arc::new(provider), &[&fallback_url], 0);
+
+    let response = handle_proxy(
+        State(Arc::clone(&state)),
+        chat_request(r#"{"model":"qwen4-35b","messages":[]}"#),
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        state.ux.fallbacks[0].last_used.load(Ordering::SeqCst),
+        0,
+        "a 5xx fallback must not start keep-alive pings"
+    );
     task.abort();
 }
