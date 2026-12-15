@@ -21,7 +21,7 @@ for n in com.jakub.serverlessify-qwen4 com.jakub.serverlessify-qwen4-guard; do
 done
 ```
 
-The proxy listens on `127.0.0.1:8130`. `run-qwen4-proxy.sh` reads the vLLM key from `qwen4.env` and the Scaleway key from `scw config get secret-key` at start and stores neither. It sets a 900 s idle timeout, a 900 s cold-start limit, a 10 s status interval, `--wake-on-completions-only`, and a 5 h daily limit (`SERVERLESSIFY_DAILY_LIMIT_HOURS` overrides, usage kept in `~/.config/serverlessify/qwen4-daily.json`).
+The proxy listens on `127.0.0.1:8130`. `run-qwen4-proxy.sh` reads the vLLM key from `qwen4.env` and the Scaleway key from `scw config get secret-key` at start and stores neither. It sets a 900 s idle timeout, a 900 s cold-start limit, a 10 s status interval, `--wake-on-completions-only`, and the default 2 h daily limit (`SERVERLESSIFY_DAILY_LIMIT_HOURS` overrides, usage kept in `~/.config/serverlessify/qwen4-daily.json`).
 
 Fallback chain (ordered): when Scaleway reports the GPU out of stock or the daily limit is reached, completions go to the abliterated BF16 Modal app `https://circit-io--qwen4-abliterated-vllm-serve.us-east.modal.run` (`serve_qwen4_abliterated.py` on profile `circit-io`), model `qwen4-35b`. Non-2xx / transport failure advances to the next entry; responses include `x-serverlessify-fallback-index`. The stock FP8 `https://east-empire-company--qwen4-modal-vllm-serve[.us-east].modal.run` returned 404 on 2026-12-09, so it is not in the default chain; set `SERVERLESSIFY_FALLBACK_URL` to re-add it once its deployment is fixed.
 
