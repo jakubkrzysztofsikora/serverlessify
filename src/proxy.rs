@@ -1,7 +1,7 @@
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{Request, State},
-    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode},
+    http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{any, get, post},
     Json, Router,
@@ -38,6 +38,7 @@ pub struct ProxyConfig {
     pub upstream_bearer: Option<String>,
     pub status_interval_secs: u64,
     pub wake_on_completions_only: bool,
+    pub wake_on_model_metadata: bool,
     pub daily_limit_hours: f64,
     pub daily_state_file: Option<PathBuf>,
     pub fallback_url: Option<String>,
@@ -93,6 +94,7 @@ struct ColdStartUx {
     status_interval: Duration,
     poll_interval: Duration,
     wake_on_completions_only: bool,
+    wake_on_model_metadata: bool,
     /// Ordered fallbacks tried left-to-right until one succeeds.
     fallbacks: Vec<Fallback>,
     progress: StdMutex<ColdStartProgress>,
@@ -105,6 +107,7 @@ impl Default for ColdStartUx {
             status_interval: Duration::from_secs(10),
             poll_interval: Duration::from_secs(2),
             wake_on_completions_only: false,
+            wake_on_model_metadata: false,
             fallbacks: Vec::new(),
             progress: StdMutex::new(ColdStartProgress::default()),
         }
@@ -280,82 +283,69 @@ impl AppState {
         }
     }
 
-    async fn ensure_awake(self: &Arc<Self>) -> Result<(), String> {
-        enum StartupAction {
-            WaitForStop,
-            WaitForStart(watch::Receiver<Option<Result<(), String>>>),
-            Start(
-                watch::Sender<Option<Result<(), String>>>,
-                watch::Receiver<Option<Result<(), String>>>,
-            ),
+    /// Admit work under the lifecycle lock. Only the transition from Stopped owns a boot task.
+    fn admit_start(self: &Arc<Self>, lifecycle: &mut LifecycleState) -> Result<(), String> {
+        if matches!(
+            lifecycle,
+            LifecycleState::Starting(_) | LifecycleState::Stopping
+        ) {
+            return Ok(());
         }
+        if let Some(message) = self.budget.refusal(Self::now_epoch()) {
+            return Err(message);
+        }
+        if matches!(lifecycle, LifecycleState::Uncertain) {
+            return Err("VM state is uncertain; refusing request".to_owned());
+        }
+        if matches!(lifecycle, LifecycleState::Stopped) {
+            let (sender, receiver) = watch::channel(None);
+            *lifecycle = LifecycleState::Starting(receiver);
+            self.begin_cold_start();
+            let state = Arc::clone(self);
+            tokio::spawn(async move {
+                let boot_result = match tokio::time::timeout(
+                    state.cold_start_timeout,
+                    state.perform_cold_start(),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err("Cold start timed out".to_owned()),
+                };
+                state.finish_cold_start(boot_result.is_ok());
+                let next = match &boot_result {
+                    Ok(()) => LifecycleState::Running,
+                    Err(message) if message == OUT_OF_STOCK_MESSAGE => LifecycleState::Stopped,
+                    Err(_) => LifecycleState::Uncertain,
+                };
+                *state.lifecycle.lock().await = next;
+                sender.send_replace(Some(boot_result));
+                state.ready_notify.notify_waiters();
+            });
+        }
+        Ok(())
+    }
 
+    async fn ensure_awake(self: &Arc<Self>) -> Result<(), String> {
         loop {
             let notified = self.ready_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            let startup_action = {
+            let result = {
                 let mut lifecycle = self.lifecycle.lock().await;
+                self.admit_start(&mut lifecycle)?;
                 match &*lifecycle {
-                    LifecycleState::Running => {
-                        return match self.budget.refusal(Self::now_epoch()) {
-                            Some(message) => Err(message),
-                            None => Ok(()),
-                        };
-                    }
-                    LifecycleState::Starting(result) => StartupAction::WaitForStart(result.clone()),
-                    LifecycleState::Stopping => StartupAction::WaitForStop,
-                    LifecycleState::Uncertain => {
-                        if let Some(message) = self.budget.refusal(Self::now_epoch()) {
-                            return Err(message);
-                        }
-                        return Err("VM state is uncertain; refusing request".to_owned());
-                    }
-                    LifecycleState::Stopped => {
-                        if let Some(message) = self.budget.refusal(Self::now_epoch()) {
-                            return Err(message);
-                        }
-                        let (sender, receiver) = watch::channel(None);
-                        *lifecycle = LifecycleState::Starting(receiver.clone());
-                        StartupAction::Start(sender, receiver)
-                    }
+                    LifecycleState::Running => return Ok(()),
+                    LifecycleState::Starting(result) => Some(result.clone()),
+                    LifecycleState::Stopping => None,
+                    _ => unreachable!("admission starts stopped VMs and refuses uncertain ones"),
                 }
             };
-
-            match startup_action {
-                StartupAction::WaitForStop => notified.await,
-                StartupAction::WaitForStart(result) => {
-                    return self.wait_for_start_result(result).await;
-                }
-                StartupAction::Start(sender, result) => {
-                    self.begin_cold_start();
-                    let state = Arc::clone(self);
-                    tokio::spawn(async move {
-                        let boot_result = match tokio::time::timeout(
-                            state.cold_start_timeout,
-                            state.perform_cold_start(),
-                        )
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => Err("Cold start timed out".to_owned()),
-                        };
-                        state.finish_cold_start(boot_result.is_ok());
-                        let next = match &boot_result {
-                            Ok(()) => LifecycleState::Running,
-                            Err(message) if message == OUT_OF_STOCK_MESSAGE => {
-                                LifecycleState::Stopped
-                            }
-                            Err(_) => LifecycleState::Uncertain,
-                        };
-                        *state.lifecycle.lock().await = next;
-                        sender.send_replace(Some(boot_result));
-                        state.ready_notify.notify_waiters();
-                    });
-                    return self.wait_for_start_result(result).await;
-                }
+            if let Some(result) = result {
+                return self.wait_for_start_result(result).await;
             }
+            notified.await;
         }
     }
 
@@ -507,6 +497,17 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
     }
 
+    if cfg.wake_on_model_metadata
+        && (!cfg.wake_on_completions_only
+            || cfg.proxy_token.as_deref().unwrap_or_default().trim().is_empty())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--wake-on-model-metadata requires --wake-on-completions-only and a nonblank --proxy-token",
+        )
+        .into());
+    }
+
     let initial_status = cfg.provider.get_status().await;
     let initial_vm_state = initial_status
         .as_ref()
@@ -574,6 +575,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         upstream_auth,
         status_interval: Duration::from_secs(cfg.status_interval_secs.max(1)),
         wake_on_completions_only: cfg.wake_on_completions_only,
+        wake_on_model_metadata: cfg.wake_on_model_metadata,
         fallbacks,
         ..ColdStartUx::default()
     };
@@ -1374,6 +1376,33 @@ fn unavailable(err: &str) -> Response {
 async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Response {
     if let Some(status) = proxy_access_failure(&state, req.headers()) {
         return (status, "Request denied").into_response();
+    }
+
+    if state.ux.wake_on_model_metadata
+        && req.method() == Method::GET
+        && req.uri().path() == "/model-metadata"
+    {
+        let guard = {
+            let mut lifecycle = state.lifecycle.lock().await;
+            if let Err(err) = state.admit_start(&mut lifecycle) {
+                return unavailable(&err);
+            }
+            if matches!(*lifecycle, LifecycleState::Starting(_)) {
+                state.touch_activity();
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "5")],
+                    "The VM is starting.",
+                )
+                    .into_response();
+            }
+            if !matches!(*lifecycle, LifecycleState::Running) {
+                return (StatusCode::SERVICE_UNAVAILABLE, "The VM is stopping.").into_response();
+            }
+            InFlightGuard::new(Arc::clone(&state), true)
+        };
+        let (parts, body) = req.into_parts();
+        return forward_upstream(state, guard, parts, UpstreamBody::Stream(body)).await;
     }
 
     let completion = sse::is_completion_call(req.method(), req.uri().path());

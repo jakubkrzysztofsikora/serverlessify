@@ -104,6 +104,10 @@ enum Commands {
         #[arg(long, env = "SERVERLESSIFY_WAKE_ON_COMPLETIONS_ONLY")]
         wake_on_completions_only: bool,
 
+        /// Also wake on GET /model-metadata; requires --wake-on-completions-only and --proxy-token
+        #[arg(long, env = "SERVERLESSIFY_WAKE_ON_MODEL_METADATA")]
+        wake_on_model_metadata: bool,
+
         /// Maximum hours per UTC day the VM may be on (billed time); 0 disables the limit
         #[arg(long, default_value_t = 2.0, env = "SERVERLESSIFY_DAILY_LIMIT_HOURS")]
         daily_limit_hours: f64,
@@ -205,6 +209,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             upstream_bearer,
             status_interval_secs,
             wake_on_completions_only,
+            wake_on_model_metadata,
             daily_limit_hours,
             daily_state_file,
             fallback_url,
@@ -258,6 +263,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 upstream_bearer,
                 status_interval_secs,
                 wake_on_completions_only,
+                wake_on_model_metadata,
                 daily_limit_hours,
                 daily_state_file,
                 fallback_url,

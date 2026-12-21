@@ -190,6 +190,13 @@ fn get_request(path: &str) -> Request<Body> {
 async fn start_upstream() -> (String, tokio::task::JoinHandle<()>) {
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route(
+            "/model-metadata",
+            get(|headers: HeaderMap| async move {
+                assert!(!headers.contains_key("x-serverlessify-proxy-token"));
+                r#"{"model":"upstream-model"}"#
+            }),
+        )
         .fallback(any(|| async { "proxied" }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -888,6 +895,139 @@ async fn idle_stop_retries_when_provider_still_reports_running() {
     assert_eq!(*provider.state.lock().await, VmState::Running);
 }
 
+fn authenticated_request(method: &str, path: &str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header("x-serverlessify-proxy-token", "proxy-token")
+        .body(Body::empty())
+        .unwrap()
+}
+
+fn completions_only_state(provider: Arc<TestProvider>, target_url: &str) -> Arc<AppState> {
+    let mut state = test_state_with_proxy_token(
+        provider,
+        target_url,
+        LifecycleState::Stopped,
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+        None,
+        Some("proxy-token"),
+    );
+    Arc::get_mut(&mut state).unwrap().ux.wake_on_completions_only = true;
+    state
+}
+
+#[tokio::test]
+async fn metadata_wake_is_opt_in_and_concurrent_reads_share_one_nonblocking_start() {
+    let (target_url, upstream_task) = start_upstream().await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, true, false));
+    let mut state = completions_only_state(Arc::clone(&provider), &target_url);
+    let metadata = || authenticated_request("GET", "/model-metadata");
+    let aged = AppState::now_epoch() - 600;
+    state.last_activity_epoch.store(aged, Ordering::Relaxed);
+    let response = handle_proxy(State(Arc::clone(&state)), metadata()).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    assert_eq!(state.last_activity_epoch.load(Ordering::Relaxed), aged);
+    assert!(matches!(*state.lifecycle.lock().await, LifecycleState::Stopped));
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+
+    Arc::get_mut(&mut state).unwrap().ux.wake_on_model_metadata = true;
+    let read = || handle_proxy(State(Arc::clone(&state)), metadata());
+    let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(read(), read())
+    })
+    .await
+    .expect("metadata waited for the blocked provider");
+    for response in [first, second] {
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "5");
+    }
+    tokio::time::timeout(Duration::from_secs(2), provider.start_started.notified())
+        .await
+        .expect("metadata did not initiate startup");
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.in_flight.load(Ordering::SeqCst), 0);
+
+    let ready = state.ready_notify.notified();
+    provider.start_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), ready)
+        .await
+        .unwrap();
+    let response = read().await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], br#"{"model":"upstream-model"}"#);
+    assert_eq!(provider.status_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn metadata_wake_leaves_unauthorized_and_passive_reads_idle_cold_and_warm() {
+    let (target_url, upstream_task) = start_upstream().await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let mut state = completions_only_state(Arc::clone(&provider), &target_url);
+    Arc::get_mut(&mut state).unwrap().ux.wake_on_model_metadata = true;
+    let aged = AppState::now_epoch() - 600;
+    state.last_activity_epoch.store(aged, Ordering::Relaxed);
+    for warm in [false, true] {
+        if warm {
+            assert!(matches!(*state.lifecycle.lock().await, LifecycleState::Stopped));
+            *state.lifecycle.lock().await = LifecycleState::Running;
+            *provider.state.lock().await = VmState::Running;
+        }
+        let mut wrong = get_request("/model-metadata");
+        wrong
+            .headers_mut()
+            .insert("x-serverlessify-proxy-token", "wrong".parse().unwrap());
+        for request in [get_request("/model-metadata"), wrong] {
+            let response = handle_proxy(State(Arc::clone(&state)), request).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let (status, _) = authenticated_request("GET", "/_serverlessify/status").into_parts();
+        let response = handle_status(State(Arc::clone(&state)), status.headers).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.last_activity_epoch.load(Ordering::Relaxed), aged);
+
+        for (method, path) in [
+            ("GET", "/health"),
+            ("GET", "/v1/models"),
+            ("GET", "/model-metadata/"),
+            ("GET", "/v1/model-metadata"),
+            ("GET", "/model-metadata-extra"),
+            ("HEAD", "/model-metadata"),
+            ("POST", "/model-metadata"),
+        ] {
+            let request = authenticated_request(method, path);
+            let response = handle_proxy(State(Arc::clone(&state)), request).await;
+            if !warm {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(!response.headers().contains_key(header::RETRY_AFTER));
+            }
+            assert_eq!(state.idle_stop_blockers.load(Ordering::SeqCst), 0);
+            drop(response);
+            assert_eq!(
+                state.last_activity_epoch.load(Ordering::Relaxed),
+                aged,
+                "{method} {path}"
+            );
+        }
+        assert_eq!(provider.status_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+    }
+    let request = authenticated_request("GET", "/model-metadata");
+    let response = handle_proxy(State(Arc::clone(&state)), request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(state.idle_stop_blockers.load(Ordering::SeqCst), 1);
+    drop(response);
+    assert!(state.last_activity_epoch.load(Ordering::Relaxed) > aged);
+    upstream_task.abort();
+}
+
 #[tokio::test]
 async fn concurrent_requests_share_one_cold_start() {
     let (target_url, upstream_task) = start_upstream().await;
@@ -1249,14 +1389,11 @@ async fn stopped_allocated_vm_starts_before_forwarding() {
     assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
     upstream_task.abort();
 }
-#[tokio::test]
-async fn invalid_target_url_is_rejected_before_provider_lookup() {
-    let occupied_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
 
-    let result = run_proxy(ProxyConfig {
-        listen: occupied_listener.local_addr().unwrap(),
-        target_url: "203.0.113.10:8000".to_owned(),
+fn test_proxy_config(provider: Arc<TestProvider>, listen: std::net::SocketAddr) -> ProxyConfig {
+    ProxyConfig {
+        listen,
+        target_url: "http://127.0.0.1:8000".to_owned(),
         health_path: "/health".to_owned(),
         idle_timeout_secs: 60,
         cold_start_timeout_secs: 60,
@@ -1265,6 +1402,7 @@ async fn invalid_target_url_is_rejected_before_provider_lookup() {
         upstream_bearer: None,
         status_interval_secs: 10,
         wake_on_completions_only: false,
+        wake_on_model_metadata: false,
         daily_limit_hours: 2.0,
         daily_state_file: None,
         fallback_url: None,
@@ -1272,9 +1410,41 @@ async fn invalid_target_url_is_rejected_before_provider_lookup() {
         fallback_model: None,
         fallback_keepalive_secs: 0,
         fallback_keepalive_idle_secs: 900,
-        provider: provider.clone(),
-    })
-    .await;
+        provider,
+    }
+}
+
+#[tokio::test]
+async fn metadata_wake_requires_completions_only_and_nonblank_token_before_provider_lookup() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    for (completions_only, token) in [
+        (false, Some("proxy-token")),
+        (true, None),
+        (true, Some("")),
+        (true, Some("  ")),
+    ] {
+        let mut config = test_proxy_config(Arc::clone(&provider), listener.local_addr().unwrap());
+        config.wake_on_completions_only = completions_only;
+        config.wake_on_model_metadata = true;
+        config.proxy_token = token.map(str::to_owned);
+        let error = run_proxy(config).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert_eq!(provider.status_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn invalid_target_url_is_rejected_before_provider_lookup() {
+    let occupied_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let listen = occupied_listener.local_addr().unwrap();
+    let mut config = test_proxy_config(Arc::clone(&provider), listen);
+    config.target_url = "203.0.113.10:8000".to_owned();
+    let result = run_proxy(config).await;
 
     assert!(result.is_err());
     assert_eq!(provider.status_calls.load(Ordering::SeqCst), 0);
@@ -1296,6 +1466,25 @@ fn state_with_budget(
     Arc::get_mut(&mut state).unwrap().budget =
         DailyBudget::with_used(2.0, used_secs, AppState::now_epoch());
     state
+}
+
+#[tokio::test]
+async fn metadata_wake_preserves_daily_limit_refusal_without_suggesting_startup() {
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let mut state = state_with_budget(Arc::clone(&provider), LifecycleState::Stopped, 7_200);
+    let config = Arc::get_mut(&mut state).unwrap();
+    config.proxy_token = Some("proxy-token".to_owned());
+    config.ux.wake_on_completions_only = true;
+    config.ux.wake_on_model_metadata = true;
+    let request = authenticated_request("GET", "/model-metadata");
+    let response = handle_proxy(State(state), request).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    let body = axum::body::to_bytes(response.into_body(), 1024)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Daily VM limit"));
+    assert_eq!(provider.status_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
