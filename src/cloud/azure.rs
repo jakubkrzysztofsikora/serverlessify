@@ -8,7 +8,7 @@ use tokio::sync::RwLock;
 use tracing::info;
 
 use super::{CloudError, CloudProvider, VmState};
-use crate::window::{Start, Window};
+use crate::window::{Start, Window, WINDOW_CLOSED_MESSAGE};
 
 const AZURE_API_VERSION: &str = "2024-03-01";
 const AZURE_NETWORK_API_VERSION: &str = "2026-03-01";
@@ -100,6 +100,11 @@ impl AzureProvider {
         }
     }
 
+    fn never_started(&self) -> bool {
+        let deployment = self.config.deployment.as_ref();
+        deployment.is_some_and(|deployment| deployment.window.never_started())
+    }
+
     fn group_url(&self) -> String {
         format!(
             "{}/subscriptions/{}/resourceGroups/{}/providers",
@@ -156,6 +161,9 @@ impl AzureProvider {
         token: &str,
     ) -> Result<VmState, CloudError> {
         let start = self.deployment_state(deployment, token).await?;
+        if self.never_started() {
+            return Ok(VmState::Stopped);
+        }
         let power = self.created_vm_state(token).await?;
         let ended = matches!(start.as_deref(), Some("Succeeded" | "Failed" | "Canceled"));
         let state = match power {
@@ -360,6 +368,9 @@ impl CloudProvider for AzureProvider {
     }
 
     async fn get_status(&self) -> Result<VmState, CloudError> {
+        if self.never_started() {
+            return Ok(VmState::Stopped);
+        }
         let token = self.get_access_token().await?;
         if let Some(deployment) = &self.config.deployment {
             return self.one_time_status(deployment, &token).await;
@@ -452,6 +463,9 @@ impl CloudProvider for AzureProvider {
     }
 
     async fn start_vm(&self) -> Result<(), CloudError> {
+        if self.never_started() {
+            return Err(CloudError::Window(WINDOW_CLOSED_MESSAGE));
+        }
         let token = self.get_access_token().await?;
         if let Some(deployment) = &self.config.deployment {
             return self.submit(deployment, &token).await;
@@ -804,7 +818,8 @@ mod tests {
             provider.start_vm().await,
             Err(CloudError::Window(window::WINDOW_CLOSED_MESSAGE))
         ));
-        assert_eq!(count(&cloud, "PUT "), 0);
+        assert_eq!(provider.get_status().await.unwrap(), VmState::Stopped);
+        assert_eq!(count(&cloud, ""), 0);
         std::fs::remove_file(path).unwrap();
         cloud.lock().unwrap().vm = Some(["Succeeded", "PowerState/running"]);
         assert_eq!(provider.get_status().await.unwrap(), VmState::Running);

@@ -212,6 +212,13 @@ impl Window {
         Ok(record)
     }
 
+    /// Closed before anything was sent. Nothing can be sent later either, so the provider has
+    /// nothing to report about it.
+    pub fn never_started(&self) -> bool {
+        self.record()
+            .is_ok_and(|record| record.start == Start::Unsent && record.finished(now_epoch()))
+    }
+
     pub fn time_left(&self) -> Duration {
         let cutoff = self.record().map_or(0, |record| record.cutoff);
         let now = SystemTime::now()
