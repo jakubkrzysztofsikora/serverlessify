@@ -80,7 +80,7 @@ Azure can also run without a client secret and without starting the VM directly.
 
 - `--azure-managed-identity` (`SERVERLESSIFY_AZURE_MANAGED_IDENTITY`) signs in as the user-assigned identity in `AZURE_CLIENT_ID` through the VM metadata service. `AZURE_TENANT_ID` is not needed, and a configured `AZURE_CLIENT_SECRET` stops the proxy from starting. There is no other sign-in to fall back to.
 - `--azure-deployment-name` and `--azure-deployment-file` create the VM through one resource-manager deployment instead of starting it. The file holds the deployment request body in `Incremental` mode. Each name works once: after the VM stops, prepare a new deployment, VM name and target before the next wake. This needs permission to write that deployment and the resources in it instead of permission to start the VM. The VM is not deallocated while Azure is still creating it, because Azure ignores that request and keeps billing. These options require `--strict-upstream`.
-- `--window-file` (`SERVERLESSIFY_WINDOW_FILE`) names the record that permits that one start. Without a readable record that matches the VM and deployment name, the proxy starts nothing. It also requires `--daily-state-file`, unless the daily limit is off.
+- `--window-file` (`SERVERLESSIFY_WINDOW_FILE`) and `--window` (`SERVERLESSIFY_WINDOW`) name the record that permits that one start and the window in it. Without a readable record that matches the window, VM and deployment name, the proxy starts nothing. It also requires `--daily-state-file`, unless the daily limit is off.
 
 ### Activation windows
 
@@ -99,7 +99,7 @@ serverlessify window revoke --file /var/lib/serverlessify/window.json --window w
 - `revoke` refuses new requests and starts, lets accepted requests finish until the cutoff, and then stops the VM. It cannot be undone.
 - The record is saved as `pending` before the deployment is sent. If the reply is lost, the proxy looks the deployment up by its name, also after a restart. While Azure does not know the deployment, nothing is sent again, callers get `424` and an error is logged.
 - `stopped_at` is written only after the deployment has ended and Azure then reports the VM as deallocated or gone.
-- A new window needs a new window name, deployment name and VM. It opens only after the previous window has `stopped_at`, or was closed without a start. A `pending` window that Azure does not know blocks new windows until you have checked the resource group yourself and moved the file away.
+- A window name works once. The deployment name and VM must differ from the previous window. A new window opens only after the previous window has `stopped_at`, or was closed without a start. A `pending` window that Azure does not know blocks new windows until you have checked the resource group yourself and moved the file away.
 - `GET /_serverlessify/status` returns the record as `window`.
 
 ## Build and test

@@ -217,6 +217,9 @@ enum Commands {
         /// Record of the activation window that permits that deployment; see `window open`
         #[arg(long, env = "SERVERLESSIFY_WINDOW_FILE")]
         window_file: Option<PathBuf>,
+        /// Name of the only window in that file this proxy may use
+        #[arg(long, env = "SERVERLESSIFY_WINDOW")]
+        window: Option<String>,
 
         // --- Scaleway Settings ---
         #[arg(long, env = "SCW_SECRET_KEY", hide_env_values = true)]
@@ -240,6 +243,7 @@ struct AzureArgs {
     deployment_name: Option<String>,
     deployment_file: Option<PathBuf>,
     window_file: Option<PathBuf>,
+    window: Option<String>,
     start_secs: u64,
 }
 
@@ -265,9 +269,14 @@ fn azure_config(args: AzureArgs, strict: bool) -> Result<AzureConfig, String> {
     let subscription_id = need(args.subscription_id, "AZURE_SUBSCRIPTION_ID")?;
     let resource_group = need(args.resource_group, "AZURE_RESOURCE_GROUP")?;
     let vm_name = need(args.vm_name, "AZURE_VM_NAME")?;
-    let deployment = match (args.deployment_name, args.deployment_file, args.window_file) {
-        (None, None, None) => None,
-        (Some(name), Some(file), Some(path)) => {
+    let deployment = match (
+        args.deployment_name,
+        args.deployment_file,
+        args.window_file,
+        args.window,
+    ) {
+        (None, None, None, None) => None,
+        (Some(name), Some(file), Some(path), Some(window)) => {
             let text = std::fs::read_to_string(&file)
                 .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
             let request: serde_json::Value = serde_json::from_str(&text)
@@ -284,6 +293,7 @@ fn azure_config(args: AzureArgs, strict: bool) -> Result<AzureConfig, String> {
             }
             let window = Arc::new(Window {
                 path,
+                window,
                 vm: format!(
                     "/subscriptions/{subscription_id}/resourceGroups/{resource_group}\
                      /providers/Microsoft.Compute/virtualMachines/{vm_name}"
@@ -298,7 +308,9 @@ fn azure_config(args: AzureArgs, strict: bool) -> Result<AzureConfig, String> {
             })
         }
         _ => {
-            return Err("the deployment name, its file and --window-file go together".into());
+            return Err(
+                "the deployment name, its file, --window-file and --window go together".into(),
+            );
         }
     };
     if strict != deployment.is_some() || strict && !args.managed_identity {
@@ -389,6 +401,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             azure_deployment_name,
             azure_deployment_file,
             window_file,
+            window: window_id,
             scw_secret_key,
             scw_zone,
             scw_server_id,
@@ -407,6 +420,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         deployment_name: azure_deployment_name,
                         deployment_file: azure_deployment_file,
                         window_file,
+                        window: window_id,
                         start_secs: cold_start_timeout_secs,
                     };
                     let config = azure_config(args, strict_upstream)?;
@@ -498,11 +512,13 @@ mod tests {
             args.deployment_name = Some("dep-a".to_owned());
             args.deployment_file = Some(file.clone());
             args.window_file = Some("window.json".into());
+            args.window = Some("w1".to_owned());
             args
         };
         let strict_accepts = |args| azure_config(args, true).is_ok();
         let accepted = azure_config(deployment(azure_args(true, None)), true);
         let window = accepted.ok().unwrap().deployment.unwrap().window;
+        assert_eq!(window.window, "w1");
         assert_eq!(window.operation_id, "dep-a");
         assert_eq!(
             window.vm,
@@ -512,6 +528,9 @@ mod tests {
         let mut unrecorded = deployment(azure_args(true, None));
         unrecorded.window_file = None;
         assert!(!strict_accepts(unrecorded));
+        let mut unbound = deployment(azure_args(true, None));
+        unbound.window = None;
+        assert!(!strict_accepts(unbound));
         assert!(!strict_accepts(azure_args(true, None)));
         assert!(!strict_accepts(deployment(azure_args(false, Some("s")))));
 

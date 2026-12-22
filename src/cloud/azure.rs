@@ -638,6 +638,7 @@ mod tests {
                 request: json!({"properties": {"mode": "Incremental"}}),
                 window: Arc::new(Window {
                     path: path.to_owned(),
+                    window: "w1".to_owned(),
                     vm: VM.to_owned(),
                     operation_id: "dep-a".to_owned(),
                     start_secs: 60,

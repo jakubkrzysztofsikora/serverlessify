@@ -155,6 +155,8 @@ pub fn revoke(path: &Path, window: &str) -> Result<Record, String> {
 /// under the lock, so an outdated process can neither reopen a window nor move its cutoff.
 pub struct Window {
     pub path: PathBuf,
+    /// Names can return in a later window, so a worker is bound to the one it was started for.
+    pub window: String,
     pub vm: String,
     pub operation_id: String,
     /// A start is refused when less time than this is left.
@@ -167,7 +169,10 @@ impl Window {
             error!(%error, "The activation window cannot be read");
             WINDOW_UNREADABLE_MESSAGE
         })?;
-        if !record.vm.eq_ignore_ascii_case(&self.vm) || record.operation_id != self.operation_id {
+        if record.window != self.window
+            || !record.vm.eq_ignore_ascii_case(&self.vm)
+            || record.operation_id != self.operation_id
+        {
             error!(window = %record.window, "The open activation window belongs to another start");
             return Err(WINDOW_UNREADABLE_MESSAGE);
         }
@@ -292,6 +297,7 @@ pub(crate) mod tests {
     fn view(path: &Path) -> Window {
         Window {
             path: path.to_owned(),
+            window: "w1".to_owned(),
             vm: "/vm-a".to_owned(),
             operation_id: "dep-a".to_owned(),
             start_secs: 60,
@@ -390,6 +396,33 @@ pub(crate) mod tests {
 
         let (_, window) = opened(600);
         window.dispatch(send).await.unwrap();
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_worker_from_an_earlier_window_cannot_use_a_later_one_with_the_same_names() {
+        let (path, stale) = opened(600);
+        assert!(stale.admit().is_ok());
+        revoke(&path, "w1").unwrap();
+        let cutoff = now_epoch() + 900;
+        open(&path, "w2", "/vm-b", "dep-b", cutoff).unwrap();
+        revoke(&path, "w2").unwrap();
+        let later = open(&path, "w3", "/vm-a", "dep-a", cutoff).unwrap();
+
+        let sends = AtomicUsize::new(0);
+        let send = || async {
+            sends.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        };
+        assert!(stale.dispatch(send).await.is_err());
+        stale.observed(true).await;
+        assert!(stale.admit().is_err() && stale.time_left().is_zero());
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        assert_eq!(load(&path).unwrap(), later);
+
+        let mut current = view(&path);
+        current.window = "w3".to_owned();
+        current.dispatch(send).await.unwrap();
         assert_eq!(sends.load(Ordering::SeqCst), 1);
     }
 

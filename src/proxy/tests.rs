@@ -1208,6 +1208,7 @@ fn open_window(cutoff_in: u64, start_secs: u64) -> (PathBuf, Arc<Window>) {
     window::open(&path, "w1", "/vm-a", "dep-a", cutoff).unwrap();
     let window = Window {
         path: path.clone(),
+        window: "w1".to_owned(),
         vm: "/vm-a".to_owned(),
         operation_id: "dep-a".to_owned(),
         start_secs,
