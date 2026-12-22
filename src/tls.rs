@@ -58,7 +58,7 @@ pub async fn serve(listener: TcpListener, acceptor: TlsAcceptor, app: Router) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::upstream_client;
+    use crate::proxy::{is_certificate_refused, upstream_client};
     use crate::window::tests::temp_file;
     use axum::routing::get;
     use std::path::PathBuf;
@@ -87,9 +87,24 @@ mod tests {
             let ask = |ca: Option<&Path>| upstream_client(true, health, ca).unwrap().get(&url);
             let answer = ask(Some(&mine)).send().await.unwrap();
             assert_eq!(answer.text().await.unwrap(), "secret");
-            assert!(ask(Some(&other)).send().await.is_err());
-            assert!(ask(None).send().await.is_err());
+            for untrusted in [Some(&*other), None] {
+                let error = ask(untrusted).send().await.unwrap_err();
+                assert!(is_certificate_refused(&error), "{error:?}");
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_server_certificate_marked_as_an_authority_is_refused_with_a_reason() {
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = temp_file();
+        let certificate = params.self_signed(&key).unwrap().pem();
+        std::fs::write(&pem, key.serialize_pem() + &certificate).unwrap();
+        let client = upstream_client(true, false, Some(&pem)).unwrap();
+        let error = client.get(served(&pem).await).send().await.unwrap_err();
+        assert!(is_certificate_refused(&error), "{error:?}");
     }
 
     #[tokio::test]

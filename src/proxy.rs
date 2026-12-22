@@ -47,6 +47,7 @@ pub struct ProxyConfig {
     pub wake_on_completions_only: bool,
     pub wake_on_model_metadata: bool,
     pub strict_upstream: bool,
+    pub forward_headers: Vec<String>,
     pub daily_limit_hours: f64,
     pub daily_state_file: Option<PathBuf>,
     pub fallback_url: Option<String>,
@@ -113,6 +114,8 @@ struct ColdStartUx {
     wake_on_completions_only: bool,
     wake_on_model_metadata: bool,
     strict: bool,
+    /// Named by the operator, on top of `STRICT_REQUEST_HEADERS`
+    forward_headers: Vec<header::HeaderName>,
     /// Ordered fallbacks tried left-to-right until one succeeds.
     fallbacks: Vec<Fallback>,
     progress: StdMutex<ColdStartProgress>,
@@ -127,6 +130,7 @@ impl Default for ColdStartUx {
             wake_on_completions_only: false,
             wake_on_model_metadata: false,
             strict: false,
+            forward_headers: Vec::new(),
             fallbacks: Vec::new(),
             progress: StdMutex::new(ColdStartProgress::default()),
         }
@@ -180,9 +184,17 @@ fn is_connection_refused(error: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+/// The certificate library's error is wrapped several times and shows only in the debug text.
+pub(crate) fn is_certificate_refused(error: &reqwest::Error) -> bool {
+    format!("{error:?}").contains("InvalidCertificate")
+}
+
 /// A refused connection means the host answered, so only the service is missing; any other connect
 /// failure means nothing is answering yet. Connected-then-closed or slow replies are a loading service.
 fn classify_probe_error(error: &reqwest::Error) -> Probe {
+    if is_certificate_refused(error) {
+        error!(reason = ?error, "The VM's certificate is refused, so it cannot become ready");
+    }
     if error.is_connect() && !is_connection_refused(error) {
         Probe::VmUnreachable
     } else {
@@ -579,6 +591,25 @@ fn validate_proxy_listener(
     }
 }
 
+fn forwarded(cfg: &ProxyConfig) -> Result<Vec<header::HeaderName>, String> {
+    if !cfg.strict_upstream && !cfg.forward_headers.is_empty() {
+        return Err("--forward-header requires --strict-upstream".into());
+    }
+    let allowed = |name: &header::HeaderName| {
+        let name = name.as_str();
+        !["authorization", "cookie", "host"].contains(&name)
+            && !HOP_BY_HOP_HEADERS.contains(&name)
+            && !name.starts_with("x-serverlessify-")
+    };
+    cfg.forward_headers
+        .iter()
+        .map(|given| match given.trim().parse() {
+            Ok(name) if allowed(&name) => Ok(name),
+            _ => Err(format!("--forward-header cannot be used for {given:?}")),
+        })
+        .collect()
+}
+
 fn validate_strict_upstream(cfg: &ProxyConfig) -> Result<(), &'static str> {
     let given = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
     if !cfg.strict_upstream {
@@ -662,6 +693,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
     if let Err(message) = validate_strict_upstream(&cfg) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
     }
+    let forward_headers = forwarded(&cfg)?;
     let upstream_ca = cfg.upstream_ca.as_deref();
     if upstream_ca.is_some() && !cfg.target_url.starts_with("https://") {
         return Err("--upstream-ca-file requires an https:// target URL".into());
@@ -749,6 +781,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         wake_on_completions_only: cfg.wake_on_completions_only,
         wake_on_model_metadata: cfg.wake_on_model_metadata,
         strict: cfg.strict_upstream,
+        forward_headers,
         fallbacks,
         ..ColdStartUx::default()
     };
@@ -1207,6 +1240,18 @@ struct UpstreamSendError {
     client_body_failed: bool,
 }
 
+const HOP_BY_HOP_HEADERS: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
 fn strip_hop_by_hop(headers: &mut HeaderMap) {
     let connection_tokens = headers
         .get_all(header::CONNECTION)
@@ -1220,17 +1265,7 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     for name in connection_tokens {
         headers.remove(name.as_str());
     }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
+    for name in HOP_BY_HOP_HEADERS {
         headers.remove(name);
     }
 }
@@ -1250,9 +1285,11 @@ impl AppState {
         if self.ux.strict {
             headers = STRICT_REQUEST_HEADERS
                 .into_iter()
+                .map(header::HeaderName::from_static)
+                .chain(self.ux.forward_headers.iter().cloned())
                 .filter_map(|name| {
-                    let value = headers.get(name)?.clone();
-                    Some((header::HeaderName::from_static(name), value))
+                    let value = headers.get(&name)?.clone();
+                    Some((name, value))
                 })
                 .collect();
         }

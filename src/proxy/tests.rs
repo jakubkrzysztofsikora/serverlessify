@@ -1,5 +1,5 @@
 use super::{
-    cut_at, handle_proxy, handle_register, handle_status, run_proxy, spawn_idle_watcher,
+    cut_at, forwarded, handle_proxy, handle_register, handle_status, run_proxy, spawn_idle_watcher,
     upstream_client, AppState, ColdStartUx, LifecycleState, ProxyConfig, RegisterPayload,
 };
 use crate::budget::DailyBudget;
@@ -955,6 +955,7 @@ fn strict_state(provider: Arc<TestProvider>, target_url: &str) -> Arc<AppState> 
     inner.http_client = upstream_client(true, false, None).unwrap();
     inner.health_client = upstream_client(true, true, None).unwrap();
     inner.ux.strict = true;
+    inner.ux.forward_headers = vec!["x-release".parse().unwrap()];
     inner.ux.wake_on_model_metadata = true;
     inner.ux.poll_interval = Duration::from_millis(10);
     inner.ux.upstream_auth = Some("Bearer runtime-token".parse().unwrap());
@@ -1041,6 +1042,8 @@ async fn strict_requests_wait_for_the_start_as_503_and_reach_the_upstream_withou
             ("x-serverlessify-token", "caller-secret"),
             ("proxy-authorization", "caller-secret"),
             ("x-request-id", "request-1"),
+            ("x-release", "release-1"),
+            ("x-release-other", "caller-secret"),
             ("content-type", "application/json"),
         ] {
             request.headers_mut().insert(name, value.parse().unwrap());
@@ -1058,6 +1061,7 @@ async fn strict_requests_wait_for_the_start_as_503_and_reach_the_upstream_withou
         );
         assert_eq!(seen["authorization"], "Bearer runtime-token");
         assert_eq!(seen["x-request-id"], "request-1");
+        assert_eq!(seen["x-release"], "release-1");
         assert_eq!(seen["content-type"], "application/json");
     }
     let refused = strict_call(&state, "GET", "/v1/models?api_key=caller-secret").await;
@@ -2059,6 +2063,29 @@ async fn stopped_allocated_vm_starts_before_forwarding() {
     upstream_task.abort();
 }
 
+#[test]
+fn a_forwarded_header_is_never_a_credential_or_available_outside_strict_mode() {
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let mut cfg = test_proxy_config(provider, "127.0.0.1:0".parse().unwrap());
+    cfg.forward_headers = vec!["X-Release".to_owned()];
+    assert!(forwarded(&cfg).is_err());
+    cfg.strict_upstream = true;
+    assert_eq!(forwarded(&cfg).unwrap(), ["x-release"]);
+    for name in [
+        "Authorization",
+        "cookie",
+        "Proxy-Authorization",
+        "Connection",
+        "host",
+        "X-Serverlessify-Proxy-Token",
+        "not a header",
+        "",
+    ] {
+        cfg.forward_headers = vec!["x-release".to_owned(), name.to_owned()];
+        assert!(forwarded(&cfg).is_err(), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn unusable_tls_settings_stop_the_proxy_before_it_asks_the_provider() {
     let missing = std::path::PathBuf::from("/nonexistent/tls.pem");
@@ -2098,6 +2125,7 @@ fn test_proxy_config(provider: Arc<TestProvider>, listen: std::net::SocketAddr) 
         wake_on_completions_only: false,
         wake_on_model_metadata: false,
         strict_upstream: false,
+        forward_headers: Vec::new(),
         daily_limit_hours: 2.0,
         daily_state_file: None,
         fallback_url: None,

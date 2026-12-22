@@ -2,6 +2,7 @@
 
 ## 0.3.0
 
+- **Strict upstream:** `--forward-header` names further request headers that the VM may receive.
 - **TLS:** the proxy can serve HTTPS with `--tls-cert-file` and `--tls-key-file`, and trust one private certificate for the VM with `--upstream-ca-file`.
 - **Fixed:** a window whose start is unresolved keeps blocking new windows after its file was renamed. The 0.2.1 README wrongly suggested that rename.
 

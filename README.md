@@ -43,7 +43,7 @@ curl -H "x-serverlessify-proxy-token: $SERVERLESSIFY_PROXY_TOKEN" \
 The example uses plain HTTP, which exposes prompts and authorization headers. Keep both network hops private, or encrypt them:
 
 - `--tls-cert-file` and `--tls-key-file` (`SERVERLESSIFY_TLS_CERT_FILE`, `SERVERLESSIFY_TLS_KEY_FILE`) serve HTTPS with TLS 1.2 or 1.3. Both options may name one PEM file. Restart the proxy after you replace the certificate.
-- `--upstream-ca-file` (`SERVERLESSIFY_UPSTREAM_CA_FILE`) trusts only the certificates in that PEM file for the VM, not the public authorities. The target URL must use `https://` and match a name in the VM's certificate. A self-signed certificate works.
+- `--upstream-ca-file` (`SERVERLESSIFY_UPSTREAM_CA_FILE`) trusts only the certificates in that PEM file for the VM, not the public authorities. The target URL must use `https://` and match a name in the VM's certificate. A self-signed certificate works unless it is marked as an authority: create it with `basicConstraints=CA:FALSE`, because `openssl req -x509` adds `CA:TRUE` by default. A refused certificate is logged as an error.
 
 ## Behavior
 
@@ -69,7 +69,7 @@ The example uses plain HTTP, which exposes prompts and authorization headers. Ke
   - The VM is ready only when `--health-path` answers `200` to the upstream bearer, without a redirect. Choose a path that checks the bearer: vLLM protects `/v1/models` but not `/health`.
   - While the VM starts, every waking request gets `503` with `Retry-After: 5`, including streams. No progress text is added.
   - A refused upstream bearer, a used Azure deployment or a closed activation window gets `424`. Retrying does not help; the configuration must change.
-  - The upstream receives only `Accept`, `Accept-Encoding`, `Content-Length`, `Content-Type`, `traceparent`, `tracestate`, `X-Request-Id` and the upstream bearer. Requests with a query string get `400`.
+  - The upstream receives only `Accept`, `Accept-Encoding`, `Content-Length`, `Content-Type`, `traceparent`, `tracestate`, `X-Request-Id` and the upstream bearer. `--forward-header` (`SERVERLESSIFY_FORWARD_HEADERS`) adds a comma-separated list of names; `Authorization`, `Cookie` and the proxy's own headers cannot be added. Requests with a query string get `400`.
 
 Scaleway's guest state `stopped in place` still incurs compute charges. The proxy uses API `poweroff` to release compute; storage and reserved IP charges may remain.
 

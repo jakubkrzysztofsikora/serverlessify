@@ -167,6 +167,14 @@ enum Commands {
         #[arg(long, env = "SERVERLESSIFY_STRICT_UPSTREAM")]
         strict_upstream: bool,
 
+        /// Comma-separated request headers that --strict-upstream also sends to the upstream
+        #[arg(
+            long = "forward-header",
+            value_delimiter = ',',
+            env = "SERVERLESSIFY_FORWARD_HEADERS"
+        )]
+        forward_headers: Vec<String>,
+
         /// Maximum hours per UTC day the VM may be on (billed time); 0 disables the limit
         #[arg(long, default_value_t = 2.0, env = "SERVERLESSIFY_DAILY_LIMIT_HOURS")]
         daily_limit_hours: f64,
@@ -400,6 +408,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             wake_on_completions_only,
             wake_on_model_metadata,
             strict_upstream,
+            forward_headers,
             daily_limit_hours,
             daily_state_file,
             fallback_url,
@@ -468,6 +477,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 wake_on_completions_only,
                 wake_on_model_metadata,
                 strict_upstream,
+                forward_headers,
                 daily_limit_hours,
                 daily_state_file,
                 fallback_url,
