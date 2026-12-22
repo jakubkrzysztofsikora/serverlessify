@@ -62,6 +62,11 @@ The example uses plain HTTP. Keep both network hops private or protect them with
 - `--fallback-keepalive-secs` (default `0`, disabled) pings `<entry>/health` every N seconds for each fallback that served a request within the last `--fallback-keepalive-idle-secs` (default `900`). A serverless upstream such as Modal scales to zero 60 s after its last request and cold boots past the edge timeout, so this keeps a used fallback warm and lets it turn off again once the idle window lapses. Keep-alive traffic bills the upstream's runtime.
 - Without a proxy token, the proxy binds only to loopback addresses. Requests also need a loopback or `localhost` `Host`, no `Origin`, and absent or `none` `Sec-Fetch-Site`.
 - `--upstream-bearer` replaces the client `Authorization` header.
+- `--strict-upstream` (`SERVERLESSIFY_STRICT_UPSTREAM`, off by default) is for a private model behind another gateway. It requires `--wake-on-completions-only` and nonblank `--upstream-bearer` and `--proxy-token` values, and refuses fallbacks and `--admin-token`.
+  - The VM is ready only when `--health-path` answers `200` to the upstream bearer, without a redirect. Choose a path that checks the bearer: vLLM protects `/v1/models` but not `/health`.
+  - While the VM starts, every waking request gets `503` with `Retry-After: 5`, including streams. No progress text is added.
+  - A refused upstream bearer or a used Azure deployment gets `424`. Retrying does not help; the configuration must change.
+  - The upstream receives only `Accept`, `Accept-Encoding`, `Content-Length`, `Content-Type`, `traceparent`, `tracestate`, `X-Request-Id` and the upstream bearer. Requests with a query string get `400`.
 
 Scaleway's guest state `stopped in place` still incurs compute charges. The proxy uses API `poweroff` to release compute; storage and reserved IP charges may remain.
 
@@ -70,6 +75,11 @@ Scaleway's guest state `stopped in place` still incurs compute charges. The prox
 Scaleway requires `SCW_SECRET_KEY`, `SCW_ZONE`, and `SCW_SERVER_ID`. Azure requires `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, and `AZURE_VM_NAME`.
 
 The proxy needs permission to read VM status and public IP, start the VM, and deallocate it.
+
+Azure can also run without a client secret and without starting the VM directly. `--strict-upstream` on Azure requires both options:
+
+- `--azure-managed-identity` (`SERVERLESSIFY_AZURE_MANAGED_IDENTITY`) signs in as the user-assigned identity in `AZURE_CLIENT_ID` through the VM metadata service. `AZURE_TENANT_ID` is not needed, and a configured `AZURE_CLIENT_SECRET` stops the proxy from starting. There is no other sign-in to fall back to.
+- `--azure-deployment-name` and `--azure-deployment-file` create the VM through one resource-manager deployment instead of starting it. The file holds the deployment request body in `Incremental` mode. Each name works once: after the VM stops, prepare a new deployment, VM name and target before the next wake. This needs permission to write that deployment and the resources in it instead of permission to start the VM. The VM is not deallocated while Azure is still creating it, because Azure ignores that request and keeps billing.
 
 ## Build and test
 

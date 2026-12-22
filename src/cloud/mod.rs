@@ -18,6 +18,12 @@ pub enum CloudError {
 
     #[error("Authentication failed: {0}")]
     Auth(String),
+
+    #[error("this activation was already submitted; prepare a new one")]
+    ActivationUsed,
+
+    #[error("the VM is still being created and cannot be released yet")]
+    StillCreating,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

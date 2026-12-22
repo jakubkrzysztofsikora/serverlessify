@@ -1,6 +1,6 @@
 use super::{
-    handle_proxy, handle_register, handle_status, run_proxy, spawn_idle_watcher, AppState,
-    ColdStartUx, LifecycleState, ProxyConfig, RegisterPayload,
+    handle_proxy, handle_register, handle_status, run_proxy, spawn_idle_watcher, upstream_client,
+    AppState, ColdStartUx, LifecycleState, ProxyConfig, RegisterPayload,
 };
 use crate::budget::DailyBudget;
 use crate::cloud::{CloudError, CloudProvider, VmState};
@@ -40,6 +40,7 @@ struct TestProvider {
     stop_state_after_accept: Mutex<VmState>,
     gate_start: bool,
     out_of_stock: bool,
+    activation_used: bool,
 }
 
 impl TestProvider {
@@ -63,6 +64,7 @@ impl TestProvider {
             }),
             gate_start,
             out_of_stock: false,
+            activation_used: false,
         }
     }
 }
@@ -90,6 +92,9 @@ impl CloudProvider for TestProvider {
 
     async fn start_vm(&self) -> Result<(), CloudError> {
         self.start_calls.fetch_add(1, Ordering::SeqCst);
+        if self.activation_used {
+            return Err(CloudError::ActivationUsed);
+        }
         if self.out_of_stock {
             return Err(CloudError::Api {
                 status: 412,
@@ -895,6 +900,288 @@ async fn idle_stop_retries_when_provider_still_reports_running() {
     assert_eq!(*provider.state.lock().await, VmState::Running);
 }
 
+struct StrictUpstream {
+    status: AtomicUsize,
+    strays: AtomicUsize,
+    seen: Mutex<Vec<HeaderMap>>,
+}
+
+async fn start_strict_upstream(status: usize) -> (String, Arc<StrictUpstream>) {
+    let upstream = Arc::new(StrictUpstream {
+        status: AtomicUsize::new(status),
+        strays: AtomicUsize::new(0),
+        seen: Mutex::new(Vec::new()),
+    });
+    async fn answer(upstream: Arc<StrictUpstream>, request: Request<Body>) -> impl IntoResponse {
+        let status = upstream.status.load(Ordering::SeqCst) as u16;
+        let ours = request.headers().get("authorization").map(|v| v.as_bytes())
+            == Some(b"Bearer runtime-token");
+        if request.uri().path() == "/elsewhere" {
+            upstream.strays.fetch_add(1, Ordering::SeqCst);
+            return (StatusCode::OK, HeaderMap::new(), "stray");
+        }
+        if request.uri().path() != "/health" {
+            upstream.seen.lock().await.push(request.headers().clone());
+        }
+        let mut headers = HeaderMap::new();
+        if status == 302 {
+            headers.insert("location", "/elsewhere".parse().unwrap());
+        }
+        let status = if ours {
+            StatusCode::from_u16(status).unwrap()
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        (status, headers, r#"{"model":"upstream-model"}"#)
+    }
+    let shared = Arc::clone(&upstream);
+    let app = Router::new().fallback(move |request| answer(Arc::clone(&shared), request));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), upstream)
+}
+
+fn strict_state(provider: Arc<TestProvider>, target_url: &str) -> Arc<AppState> {
+    let mut state = completions_only_state(provider, target_url);
+    let inner = Arc::get_mut(&mut state).unwrap();
+    inner.http_client = upstream_client(true, false).unwrap();
+    inner.health_client = upstream_client(true, true).unwrap();
+    inner.ux.strict = true;
+    inner.ux.wake_on_model_metadata = true;
+    inner.ux.poll_interval = Duration::from_millis(10);
+    inner.ux.upstream_auth = Some("Bearer runtime-token".parse().unwrap());
+    state
+}
+
+async fn strict_call(state: &Arc<AppState>, method: &str, path: &str) -> (StatusCode, bool) {
+    let request = authenticated_request(method, path);
+    let response = handle_proxy(State(Arc::clone(state)), request).await;
+    let retry = response.headers().contains_key(header::RETRY_AFTER);
+    (response.status(), retry)
+}
+
+async fn until(state: &Arc<AppState>, label: &str) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while state.lifecycle_label().await.as_str() != label {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never became {label}"));
+}
+
+#[tokio::test]
+async fn strict_readiness_needs_an_authenticated_200_without_a_redirect() {
+    for (status, expected) in [
+        (200, "running"),
+        (204, "unready"),
+        (302, "unready"),
+        (404, "unready"),
+        (503, "unready"),
+        (401, "unready"),
+        (403, "unready"),
+    ] {
+        let (target_url, upstream) = start_strict_upstream(status).await;
+        let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+        let mut state = strict_state(provider, &target_url);
+        let lifecycle = state.lifecycle_of_running_vm().await;
+        let refused = matches!(lifecycle, LifecycleState::Unready { refused: true });
+        *state.lifecycle.lock().await = lifecycle;
+        assert_eq!(state.lifecycle_label().await.as_str(), expected, "{status}");
+        assert_eq!(refused, matches!(status, 401 | 403), "{status}");
+        assert_eq!(upstream.strays.load(Ordering::SeqCst), 0);
+
+        Arc::get_mut(&mut state).unwrap().ux.upstream_auth = Some("Bearer old".parse().unwrap());
+        assert!(matches!(
+            state.lifecycle_of_running_vm().await,
+            LifecycleState::Unready { refused: true }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn strict_requests_wait_for_the_start_as_503_and_reach_the_upstream_without_caller_secrets() {
+    let (target_url, upstream) = start_strict_upstream(503).await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let state = strict_state(Arc::clone(&provider), &target_url);
+    for (method, path) in [
+        ("GET", "/model-metadata"),
+        ("POST", "/v1/chat/completions"),
+        ("POST", "/v1/completions"),
+    ] {
+        let expected = (StatusCode::SERVICE_UNAVAILABLE, true);
+        assert_eq!(strict_call(&state, method, path).await, expected);
+    }
+    upstream.status.store(200, Ordering::SeqCst);
+    until(&state, "running").await;
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+    assert!(upstream.seen.lock().await.is_empty());
+
+    for (method, path) in [
+        ("GET", "/model-metadata"),
+        ("POST", "/v1/chat/completions"),
+        ("GET", "/v1/models"),
+    ] {
+        let mut request = authenticated_request(method, path);
+        for (name, value) in [
+            ("authorization", "Bearer caller-secret"),
+            ("cookie", "session=caller-secret"),
+            ("x-api-key", "caller-secret"),
+            ("api-key", "caller-secret"),
+            ("cf-access-client-secret", "caller-secret"),
+            ("cf-access-jwt-assertion", "caller-secret"),
+            ("x-serverlessify-token", "caller-secret"),
+            ("proxy-authorization", "caller-secret"),
+            ("x-request-id", "request-1"),
+            ("content-type", "application/json"),
+        ] {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
+        let response = handle_proxy(State(Arc::clone(&state)), request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key("x-serverlessify-fallback"));
+        let body = axum::body::to_bytes(response.into_body(), 1024).await;
+        assert_eq!(&body.unwrap()[..], br#"{"model":"upstream-model"}"#);
+        let seen = upstream.seen.lock().await.pop().unwrap();
+        let sent = format!("{seen:?}");
+        assert!(
+            !sent.contains("caller-secret") && !sent.contains("proxy-token"),
+            "{sent}"
+        );
+        assert_eq!(seen["authorization"], "Bearer runtime-token");
+        assert_eq!(seen["x-request-id"], "request-1");
+        assert_eq!(seen["content-type"], "application/json");
+    }
+    let refused = strict_call(&state, "GET", "/v1/models?api_key=caller-secret").await;
+    assert_eq!(refused, (StatusCode::BAD_REQUEST, false));
+    assert!(upstream.seen.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_runtime_credential_is_final_for_callers_until_it_works_and_the_vm_still_stops() {
+    let final_error = (StatusCode::FAILED_DEPENDENCY, false);
+    let (target_url, upstream) = start_strict_upstream(401).await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let mut state = strict_state(Arc::clone(&provider), &target_url);
+    Arc::get_mut(&mut state).unwrap().idle_timeout = Duration::from_secs(600);
+    strict_call(&state, "GET", "/model-metadata").await;
+    until(&state, "unready").await;
+    for (method, path) in [
+        ("GET", "/model-metadata"),
+        ("POST", "/v1/completions"),
+        ("GET", "/v1/models"),
+    ] {
+        assert_eq!(strict_call(&state, method, path).await, final_error);
+    }
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+
+    upstream.status.store(200, Ordering::SeqCst);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+    until(&state, "running").await;
+    assert_eq!(
+        strict_call(&state, "GET", "/v1/models").await,
+        (StatusCode::OK, false)
+    );
+
+    upstream.status.store(403, Ordering::SeqCst);
+    assert_eq!(strict_call(&state, "GET", "/v1/models").await, final_error);
+    until(&state, "unready").await;
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 0);
+    state
+        .last_activity_epoch
+        .store(AppState::now_epoch() - 601, Ordering::Relaxed);
+    until(&state, "stopped").await;
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_used_activation_is_a_final_error_and_is_submitted_no_more() {
+    let (target_url, _) = start_strict_upstream(200).await;
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.activation_used = true;
+    let provider = Arc::new(provider);
+    let state = strict_state(Arc::clone(&provider), &target_url);
+    strict_call(&state, "POST", "/v1/completions").await;
+    until(&state, "activation_used").await;
+    for (method, path) in [
+        ("GET", "/model-metadata"),
+        ("POST", "/v1/completions"),
+        ("GET", "/v1/models"),
+    ] {
+        assert_eq!(
+            strict_call(&state, method, path).await,
+            (StatusCode::FAILED_DEPENDENCY, false)
+        );
+    }
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn strict_mode_refuses_unsafe_settings_before_provider_lookup() {
+    type Change = fn(&mut ProxyConfig);
+    let changes: [Change; 7] = [
+        |config| config.upstream_bearer = None,
+        |config| config.upstream_bearer = Some("  ".to_owned()),
+        |config| config.proxy_token = None,
+        |config| config.proxy_token = Some(" ".to_owned()),
+        |config| config.wake_on_completions_only = false,
+        |config| config.fallback_url = Some("https://fallback.example".to_owned()),
+        |config| config.admin_token = Some("admin".to_owned()),
+    ];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let config = || {
+        let mut config = test_proxy_config(Arc::clone(&provider), listener.local_addr().unwrap());
+        config.strict_upstream = true;
+        config.wake_on_completions_only = true;
+        config.upstream_bearer = Some("runtime-token".to_owned());
+        config.proxy_token = Some("proxy-token".to_owned());
+        config
+    };
+    for change in changes {
+        let mut config = config();
+        change(&mut config);
+        let error = run_proxy(config).await.unwrap_err();
+        assert!(error.to_string().contains("--strict-upstream"), "{error}");
+        assert_eq!(provider.status_calls.load(Ordering::SeqCst), 0);
+    }
+    let error = run_proxy(config()).await.unwrap_err();
+    assert!(!error.to_string().contains("--strict-upstream"), "{error}");
+    assert_eq!(provider.status_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_restarted_strict_proxy_does_not_serve_a_running_vm_before_it_is_ready() {
+    let (target_url, upstream) = start_strict_upstream(503).await;
+    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = free.local_addr().unwrap();
+    drop(free);
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    let mut config = test_proxy_config(Arc::clone(&provider), listen);
+    config.target_url = target_url;
+    config.strict_upstream = true;
+    config.wake_on_completions_only = true;
+    config.upstream_bearer = Some("runtime-token".to_owned());
+    config.proxy_token = Some("proxy-token".to_owned());
+    let proxy = tokio::spawn(async move { run_proxy(config).await.map_err(|e| e.to_string()) });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = loop {
+        let request = client
+            .post(format!("http://{listen}/v1/completions"))
+            .header("x-serverlessify-proxy-token", "proxy-token");
+        match request.send().await {
+            Ok(response) => break response,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+    assert!(upstream.seen.lock().await.is_empty());
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+    proxy.abort();
+}
+
 fn authenticated_request(method: &str, path: &str) -> Request<Body> {
     Request::builder()
         .method(method)
@@ -1403,6 +1690,7 @@ fn test_proxy_config(provider: Arc<TestProvider>, listen: std::net::SocketAddr) 
         status_interval_secs: 10,
         wake_on_completions_only: false,
         wake_on_model_metadata: false,
+        strict_upstream: false,
         daily_limit_hours: 2.0,
         daily_state_file: None,
         fallback_url: None,

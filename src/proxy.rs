@@ -39,6 +39,7 @@ pub struct ProxyConfig {
     pub status_interval_secs: u64,
     pub wake_on_completions_only: bool,
     pub wake_on_model_metadata: bool,
+    pub strict_upstream: bool,
     pub daily_limit_hours: f64,
     pub daily_state_file: Option<PathBuf>,
     pub fallback_url: Option<String>,
@@ -53,10 +54,16 @@ pub struct ProxyConfig {
 
 enum LifecycleState {
     Running,
+    /// The VM is on, but strict readiness has not passed. `refused`: it rejected our credential.
+    Unready {
+        refused: bool,
+    },
     Starting(watch::Receiver<Option<Result<(), String>>>),
     Stopping,
     Uncertain,
     Stopped,
+    /// The VM is off and its one-time deployment is used up.
+    Spent,
 }
 
 struct AppState {
@@ -95,6 +102,7 @@ struct ColdStartUx {
     poll_interval: Duration,
     wake_on_completions_only: bool,
     wake_on_model_metadata: bool,
+    strict: bool,
     /// Ordered fallbacks tried left-to-right until one succeeds.
     fallbacks: Vec<Fallback>,
     progress: StdMutex<ColdStartProgress>,
@@ -108,6 +116,7 @@ impl Default for ColdStartUx {
             poll_interval: Duration::from_secs(2),
             wake_on_completions_only: false,
             wake_on_model_metadata: false,
+            strict: false,
             fallbacks: Vec::new(),
             progress: StdMutex::new(ColdStartProgress::default()),
         }
@@ -124,7 +133,21 @@ enum Probe {
     Healthy,
     ServiceStarting,
     VmUnreachable,
+    Refused,
 }
+
+const UPSTREAM_REFUSED_MESSAGE: &str = "The upstream refused the proxy's credential";
+const ACTIVATION_USED_MESSAGE: &str = "This activation was already used; configure a new one";
+const VM_STARTING_MESSAGE: &str = "The VM is starting.";
+const STRICT_REQUEST_HEADERS: [&str; 7] = [
+    "accept",
+    "accept-encoding",
+    "content-length",
+    "content-type",
+    "traceparent",
+    "tracestate",
+    "x-request-id",
+];
 fn url_ip(url: &reqwest::Url) -> Option<IpAddr> {
     let host = url.host_str()?;
     let host = host
@@ -226,10 +249,31 @@ impl AppState {
             self.health_path.trim_start_matches('/')
         );
 
-        match self.health_client.get(&url).send().await {
+        let mut request = self.health_client.get(&url);
+        if let (true, Some(auth)) = (self.ux.strict, &self.ux.upstream_auth) {
+            request = request.header(header::AUTHORIZATION, auth.clone());
+        }
+        match request.send().await {
+            Ok(resp) if self.ux.strict => match resp.status() {
+                StatusCode::OK => Probe::Healthy,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Probe::Refused,
+                _ => Probe::ServiceStarting,
+            },
             Ok(resp) if resp.status().as_u16() < 500 => Probe::Healthy,
             Ok(_) => Probe::ServiceStarting,
             Err(error) => classify_probe_error(&error),
+        }
+    }
+
+    async fn lifecycle_of_running_vm(&self) -> LifecycleState {
+        if !self.ux.strict {
+            return LifecycleState::Running;
+        }
+        match self.probe_upstream().await {
+            Probe::Healthy => LifecycleState::Running,
+            probe => LifecycleState::Unready {
+                refused: probe == Probe::Refused,
+            },
         }
     }
 
@@ -269,10 +313,12 @@ impl AppState {
     async fn lifecycle_label(&self) -> LifecycleLabel {
         match &*self.lifecycle.lock().await {
             LifecycleState::Running => LifecycleLabel::Running,
+            LifecycleState::Unready { .. } => LifecycleLabel::Unready,
             LifecycleState::Starting(_) => LifecycleLabel::Starting,
             LifecycleState::Stopping => LifecycleLabel::Stopping,
             LifecycleState::Uncertain => LifecycleLabel::Uncertain,
             LifecycleState::Stopped => LifecycleLabel::Stopped,
+            LifecycleState::Spent => LifecycleLabel::Spent,
         }
     }
 
@@ -297,6 +343,17 @@ impl AppState {
         if matches!(lifecycle, LifecycleState::Uncertain) {
             return Err("VM state is uncertain; refusing request".to_owned());
         }
+        if matches!(lifecycle, LifecycleState::Spent) {
+            return Err(ACTIVATION_USED_MESSAGE.to_owned());
+        }
+        if let LifecycleState::Unready { refused } = lifecycle {
+            return Err(if *refused {
+                UPSTREAM_REFUSED_MESSAGE
+            } else {
+                VM_STARTING_MESSAGE
+            }
+            .to_owned());
+        }
         if matches!(lifecycle, LifecycleState::Stopped) {
             let (sender, receiver) = watch::channel(None);
             *lifecycle = LifecycleState::Starting(receiver);
@@ -316,6 +373,10 @@ impl AppState {
                 let next = match &boot_result {
                     Ok(()) => LifecycleState::Running,
                     Err(message) if message == OUT_OF_STOCK_MESSAGE => LifecycleState::Stopped,
+                    Err(message) if message == ACTIVATION_USED_MESSAGE => LifecycleState::Spent,
+                    Err(message) if message == UPSTREAM_REFUSED_MESSAGE => {
+                        LifecycleState::Unready { refused: true }
+                    }
                     Err(_) => LifecycleState::Uncertain,
                 };
                 *state.lifecycle.lock().await = next;
@@ -400,6 +461,8 @@ impl AppState {
                 self.provider.start_vm().await.map_err(|e| {
                     if is_out_of_stock(&e) {
                         OUT_OF_STOCK_MESSAGE.to_owned()
+                    } else if matches!(e, CloudError::ActivationUsed) {
+                        ACTIVATION_USED_MESSAGE.to_owned()
                     } else {
                         format!("Failed to start VM: {e}")
                     }
@@ -422,6 +485,7 @@ impl AppState {
                 }
                 Probe::ServiceStarting => self.advance_phase(ColdStartPhase::ModelLoading),
                 Probe::VmUnreachable => self.advance_phase(ColdStartPhase::VmBooting),
+                Probe::Refused => return Err(UPSTREAM_REFUSED_MESSAGE.to_owned()),
             }
             tokio::time::sleep(self.ux.poll_interval).await;
         }
@@ -489,6 +553,40 @@ fn validate_proxy_listener(
     }
 }
 
+fn validate_strict_upstream(cfg: &ProxyConfig) -> Result<(), &'static str> {
+    let given = |value: &Option<String>| value.as_deref().is_some_and(|v| !v.trim().is_empty());
+    if !cfg.strict_upstream {
+        Ok(())
+    } else if !given(&cfg.upstream_bearer) || !given(&cfg.proxy_token) {
+        Err("--strict-upstream requires a nonblank --upstream-bearer and --proxy-token")
+    } else if !cfg.wake_on_completions_only {
+        Err("--strict-upstream requires --wake-on-completions-only")
+    } else if given(&cfg.fallback_url) || given(&cfg.admin_token) {
+        Err("--strict-upstream allows neither fallbacks nor target registration")
+    } else {
+        Ok(())
+    }
+}
+
+/// Strict mode sends a credential on every call, so it never leaves for a redirect or a proxy.
+fn upstream_client(strict: bool, health: bool) -> reqwest::Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+    builder = if health {
+        builder
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
+    } else {
+        builder.connect_timeout(Duration::from_secs(15))
+    };
+    if strict {
+        builder = builder.no_proxy();
+    }
+    if strict || !health {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    builder.build()
+}
+
 pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error>> {
     if let Err(message) = validate_target_url(&cfg.target_url) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
@@ -507,13 +605,21 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         )
         .into());
     }
+    if let Err(message) = validate_strict_upstream(&cfg) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
+    }
 
     let initial_status = cfg.provider.get_status().await;
     let initial_vm_state = initial_status
         .as_ref()
         .map(|state| *state)
         .unwrap_or(VmState::Unknown);
-    let initial_lifecycle = lifecycle_for_initial_status(&initial_status);
+    let initial_lifecycle = match lifecycle_for_initial_status(&initial_status) {
+        LifecycleState::Running if cfg.strict_upstream => {
+            LifecycleState::Unready { refused: false }
+        }
+        lifecycle => lifecycle,
+    };
 
     info!(
         provider = cfg.provider.name(),
@@ -576,6 +682,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         status_interval: Duration::from_secs(cfg.status_interval_secs.max(1)),
         wake_on_completions_only: cfg.wake_on_completions_only,
         wake_on_model_metadata: cfg.wake_on_model_metadata,
+        strict: cfg.strict_upstream,
         fallbacks,
         ..ColdStartUx::default()
     };
@@ -601,14 +708,8 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         cold_start_timeout: Duration::from_secs(cfg.cold_start_timeout_secs),
         admin_token: cfg.admin_token,
         proxy_token: cfg.proxy_token.filter(|token| !token.is_empty()),
-        http_client: reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .build()?,
-        health_client: reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(3))
-            .build()?,
+        http_client: upstream_client(cfg.strict_upstream, false)?,
+        health_client: upstream_client(cfg.strict_upstream, true)?,
         in_flight: AtomicUsize::new(0),
         idle_stop_blockers: AtomicUsize::new(0),
         last_activity_epoch: AtomicU64::new(AppState::now_epoch()),
@@ -660,7 +761,7 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                 let mut lifecycle = state.lifecycle.lock().await;
                 match &*lifecycle {
                     LifecycleState::Uncertain => IdleAction::Reconcile,
-                    LifecycleState::Running => {
+                    LifecycleState::Running | LifecycleState::Unready { .. } => {
                         state.budget.begin_run(now);
                         let over_budget = state.budget.exhausted(now);
                         let idle = state.idle_stop_blockers.load(Ordering::SeqCst) == 0
@@ -668,11 +769,13 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                         if over_budget || idle {
                             *lifecycle = LifecycleState::Stopping;
                             IdleAction::Stop { over_budget }
+                        } else if matches!(&*lifecycle, LifecycleState::Unready { .. }) {
+                            IdleAction::Reconcile
                         } else {
                             IdleAction::None
                         }
                     }
-                    LifecycleState::Stopped => {
+                    LifecycleState::Stopped | LifecycleState::Spent => {
                         state.budget.end_run(now);
                         IdleAction::None
                     }
@@ -688,13 +791,16 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                         tokio::time::timeout(state.cold_start_timeout, state.provider.get_status())
                             .await;
                     let next_lifecycle = match status {
-                        Ok(Ok(VmState::Running)) => LifecycleState::Running,
+                        Ok(Ok(VmState::Running)) => state.lifecycle_of_running_vm().await,
                         Ok(Ok(VmState::Stopped)) => LifecycleState::Stopped,
                         _ => LifecycleState::Uncertain,
                     };
                     let reconciled = {
                         let mut lifecycle = state.lifecycle.lock().await;
-                        if matches!(&*lifecycle, LifecycleState::Uncertain) {
+                        if matches!(
+                            &*lifecycle,
+                            LifecycleState::Uncertain | LifecycleState::Unready { .. }
+                        ) {
                             *lifecycle = next_lifecycle;
                             true
                         } else {
@@ -726,7 +832,7 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                             Ok(()) => (LifecycleState::Stopped, None),
                             Err(last_state) => {
                                 let next = match last_state {
-                                    VmState::Running => LifecycleState::Running,
+                                    VmState::Running => state.lifecycle_of_running_vm().await,
                                     VmState::Stopped => LifecycleState::Stopped,
                                     _ => LifecycleState::Uncertain,
                                 };
@@ -1036,6 +1142,15 @@ impl AppState {
         headers.remove(header::HOST);
         headers.remove("x-serverlessify-proxy-token");
         headers.remove("x-serverlessify-token");
+        if self.ux.strict {
+            headers = STRICT_REQUEST_HEADERS
+                .into_iter()
+                .filter_map(|name| {
+                    let value = headers.get(name)?.clone();
+                    Some((header::HeaderName::from_static(name), value))
+                })
+                .collect();
+        }
         if buffered {
             headers.remove(header::CONTENT_LENGTH);
         }
@@ -1363,8 +1478,24 @@ async fn relay_fallback(
 const OUT_OF_STOCK_MESSAGE: &str =
     "VM out of stock: the cloud provider has no capacity for this server type right now";
 
+fn vm_starting() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "5")],
+        VM_STARTING_MESSAGE,
+    )
+        .into_response()
+}
+
 fn unavailable(err: &str) -> Response {
+    if err == VM_STARTING_MESSAGE {
+        return vm_starting();
+    }
     error!(error = %err, "Request unavailable");
+    if matches!(err, UPSTREAM_REFUSED_MESSAGE | ACTIVATION_USED_MESSAGE) {
+        // Clients retry every 5xx, and retrying cannot fix either of these.
+        return (StatusCode::FAILED_DEPENDENCY, err.to_owned()).into_response();
+    }
     let body = if err.starts_with(LIMIT_REFUSAL_PREFIX) || err.starts_with(OUT_OF_STOCK_MESSAGE) {
         err.to_owned()
     } else {
@@ -1378,10 +1509,15 @@ async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Respo
         return (status, "Request denied").into_response();
     }
 
-    if state.ux.wake_on_model_metadata
+    if state.ux.strict && req.uri().query().is_some() {
+        return (StatusCode::BAD_REQUEST, "Query strings are not forwarded").into_response();
+    }
+
+    let metadata_wake = state.ux.wake_on_model_metadata
         && req.method() == Method::GET
-        && req.uri().path() == "/model-metadata"
-    {
+        && req.uri().path() == "/model-metadata";
+    let completion = sse::is_completion_call(req.method(), req.uri().path());
+    if metadata_wake || (state.ux.strict && completion) {
         let guard = {
             let mut lifecycle = state.lifecycle.lock().await;
             if let Err(err) = state.admit_start(&mut lifecycle) {
@@ -1389,12 +1525,7 @@ async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Respo
             }
             if matches!(*lifecycle, LifecycleState::Starting(_)) {
                 state.touch_activity();
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    [(header::RETRY_AFTER, "5")],
-                    "The VM is starting.",
-                )
-                    .into_response();
+                return vm_starting();
             }
             if !matches!(*lifecycle, LifecycleState::Running) {
                 return (StatusCode::SERVICE_UNAVAILABLE, "The VM is stopping.").into_response();
@@ -1405,7 +1536,6 @@ async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Respo
         return forward_upstream(state, guard, parts, UpstreamBody::Stream(body)).await;
     }
 
-    let completion = sse::is_completion_call(req.method(), req.uri().path());
     let chat_completion = sse::is_chat_completion_call(req.method(), req.uri().path());
     let completions_only = state.ux.wake_on_completions_only;
     let guard = InFlightGuard::new(Arc::clone(&state), completion || !completions_only);
@@ -1413,12 +1543,19 @@ async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Respo
 
     if !completion {
         if completions_only {
-            if state.lifecycle_label().await != LifecycleLabel::Running {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "The VM is off. A chat completion request starts it.",
-                )
-                    .into_response();
+            match &*state.lifecycle.lock().await {
+                LifecycleState::Running => {}
+                LifecycleState::Unready { refused: true } => {
+                    return unavailable(UPSTREAM_REFUSED_MESSAGE)
+                }
+                LifecycleState::Spent => return unavailable(ACTIVATION_USED_MESSAGE),
+                _ => {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The VM is off. A chat completion request starts it.",
+                    )
+                        .into_response()
+                }
             }
         } else if let Err(err) = state.ensure_awake().await {
             return unavailable(&err);
@@ -1473,6 +1610,16 @@ async fn forward_upstream(
             return (StatusCode::BAD_GATEWAY, "Upstream request failed").into_response();
         }
     };
+
+    if state.ux.strict
+        && matches!(
+            upstream_resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+    {
+        state.mark_uncertain_if_running().await;
+        return unavailable(UPSTREAM_REFUSED_MESSAGE);
+    }
 
     let mut response_headers = upstream_resp.headers().clone();
     strip_hop_by_hop(&mut response_headers);

@@ -48,20 +48,24 @@ impl Default for ColdStartProgress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LifecycleLabel {
     Running,
+    Unready,
     Starting,
     Stopping,
     Uncertain,
     Stopped,
+    Spent,
 }
 
 impl LifecycleLabel {
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::Unready => "unready",
             Self::Starting => "starting",
             Self::Stopping => "stopping",
             Self::Uncertain => "uncertain",
             Self::Stopped => "stopped",
+            Self::Spent => "activation_used",
         }
     }
 }

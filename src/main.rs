@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
-use crate::cloud::azure::{AzureConfig, AzureProvider};
+use crate::cloud::azure::{AzureConfig, AzureCredential, AzureDeployment, AzureProvider};
 use crate::cloud::scaleway::{ScalewayConfig, ScalewayProvider};
 use crate::cloud::CloudProvider;
 
@@ -108,6 +108,11 @@ enum Commands {
         #[arg(long, env = "SERVERLESSIFY_WAKE_ON_MODEL_METADATA")]
         wake_on_model_metadata: bool,
 
+        /// Ready only after an authenticated 200 from the health path; no fallbacks, no
+        /// registration, and only a fixed set of request headers reaches the upstream
+        #[arg(long, env = "SERVERLESSIFY_STRICT_UPSTREAM")]
+        strict_upstream: bool,
+
         /// Maximum hours per UTC day the VM may be on (billed time); 0 disables the limit
         #[arg(long, default_value_t = 2.0, env = "SERVERLESSIFY_DAILY_LIMIT_HOURS")]
         daily_limit_hours: f64,
@@ -159,6 +164,15 @@ enum Commands {
         azure_resource_group: Option<String>,
         #[arg(long, env = "AZURE_VM_NAME")]
         azure_vm_name: Option<String>,
+        /// Sign in as the managed identity AZURE_CLIENT_ID; refuses a configured client secret
+        #[arg(long, env = "SERVERLESSIFY_AZURE_MANAGED_IDENTITY")]
+        azure_managed_identity: bool,
+        /// Create the VM through this one-time deployment name instead of starting it
+        #[arg(long, env = "SERVERLESSIFY_AZURE_DEPLOYMENT_NAME")]
+        azure_deployment_name: Option<String>,
+        /// JSON request body of that deployment
+        #[arg(long, env = "SERVERLESSIFY_AZURE_DEPLOYMENT_FILE")]
+        azure_deployment_file: Option<PathBuf>,
 
         // --- Scaleway Settings ---
         #[arg(long, env = "SCW_SECRET_KEY", hide_env_values = true)]
@@ -168,6 +182,73 @@ enum Commands {
         #[arg(long, env = "SCW_SERVER_ID")]
         scw_server_id: Option<String>,
     },
+}
+
+#[derive(Default)]
+struct AzureArgs {
+    tenant_id: Option<String>,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    subscription_id: Option<String>,
+    resource_group: Option<String>,
+    vm_name: Option<String>,
+    managed_identity: bool,
+    deployment_name: Option<String>,
+    deployment_file: Option<PathBuf>,
+}
+
+fn azure_config(args: AzureArgs, strict: bool) -> Result<AzureConfig, String> {
+    let need = |value: Option<String>, name: &str| {
+        value
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| format!("{name} is required"))
+    };
+    let client_id = need(args.client_id, "AZURE_CLIENT_ID")?;
+    let credential = if args.managed_identity {
+        if args.client_secret.is_some_and(|secret| !secret.is_empty()) {
+            return Err("a managed identity cannot be combined with AZURE_CLIENT_SECRET".into());
+        }
+        AzureCredential::ManagedIdentity { client_id }
+    } else {
+        AzureCredential::ClientSecret {
+            tenant_id: need(args.tenant_id, "AZURE_TENANT_ID")?,
+            client_id,
+            client_secret: need(args.client_secret, "AZURE_CLIENT_SECRET")?,
+        }
+    };
+    let deployment = match (args.deployment_name, args.deployment_file) {
+        (None, None) => None,
+        (Some(name), Some(file)) => {
+            let text = std::fs::read_to_string(&file)
+                .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+            let request: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| format!("{} is not JSON: {error}", file.display()))?;
+            if request["properties"]["mode"] != "Incremental" {
+                return Err("the deployment request must use Incremental mode".into());
+            }
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            {
+                return Err("the deployment name is not valid".into());
+            }
+            Some(AzureDeployment { name, request })
+        }
+        _ => return Err("the deployment name and file must be given together".into()),
+    };
+    if strict && !(args.managed_identity && deployment.is_some()) {
+        return Err(
+            "--strict-upstream on Azure requires a managed identity and a named deployment".into(),
+        );
+    }
+    Ok(AzureConfig {
+        credential,
+        subscription_id: need(args.subscription_id, "AZURE_SUBSCRIPTION_ID")?,
+        resource_group: need(args.resource_group, "AZURE_RESOURCE_GROUP")?,
+        vm_name: need(args.vm_name, "AZURE_VM_NAME")?,
+        deployment,
+    })
 }
 
 #[tokio::main]
@@ -210,6 +291,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             status_interval_secs,
             wake_on_completions_only,
             wake_on_model_metadata,
+            strict_upstream,
             daily_limit_hours,
             daily_state_file,
             fallback_url,
@@ -223,24 +305,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             azure_subscription_id,
             azure_resource_group,
             azure_vm_name,
+            azure_managed_identity,
+            azure_deployment_name,
+            azure_deployment_file,
             scw_secret_key,
             scw_zone,
             scw_server_id,
         } => {
             let cloud_provider: Arc<dyn CloudProvider> = match provider {
                 ProviderKind::Azure => {
-                    let cfg = AzureConfig {
-                        tenant_id: azure_tenant_id.expect("AZURE_TENANT_ID is required"),
-                        client_id: azure_client_id.expect("AZURE_CLIENT_ID is required"),
-                        client_secret: azure_client_secret
-                            .expect("AZURE_CLIENT_SECRET is required"),
-                        subscription_id: azure_subscription_id
-                            .expect("AZURE_SUBSCRIPTION_ID is required"),
-                        resource_group: azure_resource_group
-                            .expect("AZURE_RESOURCE_GROUP is required"),
-                        vm_name: azure_vm_name.expect("AZURE_VM_NAME is required"),
+                    let args = AzureArgs {
+                        tenant_id: azure_tenant_id,
+                        client_id: azure_client_id,
+                        client_secret: azure_client_secret,
+                        subscription_id: azure_subscription_id,
+                        resource_group: azure_resource_group,
+                        vm_name: azure_vm_name,
+                        managed_identity: azure_managed_identity,
+                        deployment_name: azure_deployment_name,
+                        deployment_file: azure_deployment_file,
                     };
-                    Arc::new(AzureProvider::new(cfg))
+                    Arc::new(AzureProvider::new(azure_config(args, strict_upstream)?))
                 }
                 ProviderKind::Scaleway => {
                     let cfg = ScalewayConfig {
@@ -264,6 +349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 status_interval_secs,
                 wake_on_completions_only,
                 wake_on_model_metadata,
+                strict_upstream,
                 daily_limit_hours,
                 daily_state_file,
                 fallback_url,
@@ -282,8 +368,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Commands};
+    use super::{azure_config, AzureArgs, AzureCredential, Cli, Commands};
     use clap::Parser;
+
+    fn azure_args(managed_identity: bool, secret: Option<&str>) -> AzureArgs {
+        let text = |value: &str| Some(value.to_owned());
+        AzureArgs {
+            tenant_id: text("tenant"),
+            client_id: text("client"),
+            client_secret: secret.map(str::to_owned),
+            subscription_id: text("sub"),
+            resource_group: text("group"),
+            vm_name: text("vm"),
+            managed_identity,
+            ..AzureArgs::default()
+        }
+    }
+
+    #[test]
+    fn a_managed_identity_never_shares_a_configuration_with_a_client_secret() {
+        let error = azure_config(azure_args(true, Some("secret")), false).err();
+        assert!(error.unwrap().contains("cannot be combined"));
+        let managed = azure_config(azure_args(true, None), false).ok().unwrap();
+        assert!(matches!(
+            managed.credential,
+            AzureCredential::ManagedIdentity { .. }
+        ));
+        let secret = azure_config(azure_args(false, Some("secret")), false);
+        assert!(matches!(
+            secret.ok().unwrap().credential,
+            AzureCredential::ClientSecret { .. }
+        ));
+        let missing = azure_config(azure_args(false, None), false).err();
+        assert_eq!(missing.unwrap(), "AZURE_CLIENT_SECRET is required");
+    }
+
+    #[test]
+    fn strict_azure_needs_a_managed_identity_and_a_named_deployment() {
+        let file = std::env::temp_dir().join(format!("deployment-{}.json", std::process::id()));
+        std::fs::write(&file, r#"{"properties": {"mode": "Incremental"}}"#).unwrap();
+        let deployment = |mut args: AzureArgs| {
+            args.deployment_name = Some("dep-a".to_owned());
+            args.deployment_file = Some(file.clone());
+            args
+        };
+        let strict_accepts = |args| azure_config(args, true).is_ok();
+        assert!(strict_accepts(deployment(azure_args(true, None))));
+        assert!(!strict_accepts(azure_args(true, None)));
+        assert!(!strict_accepts(deployment(azure_args(false, Some("s")))));
+
+        let mut escaping = deployment(azure_args(true, None));
+        escaping.deployment_name = Some("../other".to_owned());
+        assert!(!strict_accepts(escaping));
+        std::fs::write(&file, r#"{"properties": {"mode": "Complete"}}"#).unwrap();
+        assert!(!strict_accepts(deployment(azure_args(true, None))));
+        std::fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn proxy_default_bind_is_loopback() {
