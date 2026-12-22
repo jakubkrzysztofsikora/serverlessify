@@ -604,7 +604,12 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
 
     if cfg.wake_on_model_metadata
         && (!cfg.wake_on_completions_only
-            || cfg.proxy_token.as_deref().unwrap_or_default().trim().is_empty())
+            || cfg
+                .proxy_token
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty())
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -850,47 +855,6 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                         "{reason}"
                     );
                     shut_down(&state).await;
-                    let stop_started = Instant::now();
-                    let stop_result =
-                        tokio::time::timeout(state.cold_start_timeout, state.provider.stop_vm())
-                            .await;
-                    let (next_lifecycle, stop_error) = match stop_result {
-                        Ok(Ok(())) => match state.wait_for_vm_stopped(stop_started).await {
-                            Ok(()) => (LifecycleState::Stopped, None),
-                            Err(last_state) => {
-                                let next = match last_state {
-                                    VmState::Running => state.lifecycle_of_running_vm().await,
-                                    VmState::Stopped => LifecycleState::Stopped,
-                                    _ => LifecycleState::Uncertain,
-                                };
-                                (
-                                    next,
-                                    Some(format!(
-                                        "Accepted VM stop was not confirmed; last provider state: {last_state:?}"
-                                    )),
-                                )
-                            }
-                        },
-                        Ok(Err(error)) => (
-                            LifecycleState::Uncertain,
-                            Some(format!("Failed to stop VM: {error}")),
-                        ),
-                        Err(_) => (
-                            LifecycleState::Uncertain,
-                            Some("Timed out while requesting VM shutdown".to_owned()),
-                        ),
-                    };
-                    if matches!(next_lifecycle, LifecycleState::Stopped) {
-                        state.budget.end_run(AppState::now_epoch());
-                    }
-                    {
-                        let mut lifecycle = state.lifecycle.lock().await;
-                        *lifecycle = next_lifecycle;
-                    }
-                    state.ready_notify.notify_waiters();
-                    if let Some(err) = stop_error {
-                        error!(error = %err, "Idle-stop operation failed");
-                    }
                 }
             }
         }
@@ -899,6 +863,46 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
 
 /// Stops the VM and waits for the provider to confirm it. The caller has set `Stopping`.
 async fn shut_down(state: &AppState) {
+    let stop_started = Instant::now();
+    let stop_result =
+        tokio::time::timeout(state.cold_start_timeout, state.provider.stop_vm()).await;
+    let (next_lifecycle, stop_error) = match stop_result {
+        Ok(Ok(())) => match state.wait_for_vm_stopped(stop_started).await {
+            Ok(()) => (LifecycleState::Stopped, None),
+            Err(last_state) => {
+                let next = match last_state {
+                    VmState::Running => state.lifecycle_of_running_vm().await,
+                    VmState::Stopped => LifecycleState::Stopped,
+                    _ => LifecycleState::Uncertain,
+                };
+                (
+                    next,
+                    Some(format!(
+                        "Accepted VM stop was not confirmed; last provider state: {last_state:?}"
+                    )),
+                )
+            }
+        },
+        Ok(Err(error)) => (
+            LifecycleState::Uncertain,
+            Some(format!("Failed to stop VM: {error}")),
+        ),
+        Err(_) => (
+            LifecycleState::Uncertain,
+            Some("Timed out while requesting VM shutdown".to_owned()),
+        ),
+    };
+    if matches!(next_lifecycle, LifecycleState::Stopped) {
+        state.budget.end_run(AppState::now_epoch());
+    }
+    {
+        let mut lifecycle = state.lifecycle.lock().await;
+        *lifecycle = next_lifecycle;
+    }
+    state.ready_notify.notify_waiters();
+    if let Some(err) = stop_error {
+        error!(error = %err, "Idle-stop operation failed");
+    }
 }
 
 /// A used fallback stays warm only for the idle window after its last request.
@@ -919,9 +923,7 @@ fn spawn_fallback_keepalive(state: Arc<AppState>, interval: Duration) {
             let due: Vec<usize> = (0..state.ux.fallbacks.len())
                 .filter(|index| {
                     keepalive_due(
-                        state.ux.fallbacks[*index]
-                            .last_used
-                            .load(Ordering::Relaxed),
+                        state.ux.fallbacks[*index].last_used.load(Ordering::Relaxed),
                         now,
                         state.fallback_keepalive_idle,
                     )

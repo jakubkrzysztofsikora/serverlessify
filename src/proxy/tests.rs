@@ -1279,7 +1279,10 @@ fn completions_only_state(provider: Arc<TestProvider>, target_url: &str) -> Arc<
         None,
         Some("proxy-token"),
     );
-    Arc::get_mut(&mut state).unwrap().ux.wake_on_completions_only = true;
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .ux
+        .wake_on_completions_only = true;
     state
 }
 
@@ -1295,7 +1298,10 @@ async fn metadata_wake_is_opt_in_and_concurrent_reads_share_one_nonblocking_star
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(!response.headers().contains_key(header::RETRY_AFTER));
     assert_eq!(state.last_activity_epoch.load(Ordering::Relaxed), aged);
-    assert!(matches!(*state.lifecycle.lock().await, LifecycleState::Stopped));
+    assert!(matches!(
+        *state.lifecycle.lock().await,
+        LifecycleState::Stopped
+    ));
     assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
 
     Arc::get_mut(&mut state).unwrap().ux.wake_on_model_metadata = true;
@@ -1341,7 +1347,10 @@ async fn metadata_wake_leaves_unauthorized_and_passive_reads_idle_cold_and_warm(
     state.last_activity_epoch.store(aged, Ordering::Relaxed);
     for warm in [false, true] {
         if warm {
-            assert!(matches!(*state.lifecycle.lock().await, LifecycleState::Stopped));
+            assert!(matches!(
+                *state.lifecycle.lock().await,
+                LifecycleState::Stopped
+            ));
             *state.lifecycle.lock().await = LifecycleState::Running;
             *provider.state.lock().await = VmState::Running;
         }
@@ -2204,10 +2213,11 @@ async fn without_a_fallback_out_of_stock_still_reports_the_outage() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
-async fn start_status_fallback(status: StatusCode, body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
-    let app = Router::new().fallback(any(move || async move {
-        (status, body).into_response()
-    }));
+async fn start_status_fallback(
+    status: StatusCode,
+    body: &'static str,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new().fallback(any(move || async move { (status, body).into_response() }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     (
@@ -2220,7 +2230,8 @@ async fn start_status_fallback(status: StatusCode, body: &'static str) -> (Strin
 
 #[tokio::test]
 async fn fallback_chain_advances_past_a_failing_upstream_to_the_next() {
-    let (bad_url, bad_task) = start_status_fallback(StatusCode::PAYMENT_REQUIRED, "spend capped").await;
+    let (bad_url, bad_task) =
+        start_status_fallback(StatusCode::PAYMENT_REQUIRED, "spend capped").await;
     let (good_url, good_task) = start_echo_fallback().await;
     let mut provider = TestProvider::new(VmState::Stopped, false, false);
     provider.out_of_stock = true;
@@ -2369,10 +2380,7 @@ async fn served_fallback_arms_keepalive() {
     .await;
 
     assert_eq!(response.status(), StatusCode::OK);
-    assert_ne!(
-        state.ux.fallbacks[0].last_used.load(Ordering::SeqCst),
-        0
-    );
+    assert_ne!(state.ux.fallbacks[0].last_used.load(Ordering::SeqCst), 0);
     task.abort();
 }
 
