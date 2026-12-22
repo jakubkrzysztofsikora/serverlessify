@@ -19,10 +19,15 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     sync_directory(path)
 }
 
+pub fn directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 #[cfg(unix)]
 pub fn sync_directory(path: &Path) -> Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    File::open(parent.unwrap_or(Path::new(".")))?.sync_all()
+    File::open(directory(path))?.sync_all()
 }
 
 #[cfg(not(unix))]

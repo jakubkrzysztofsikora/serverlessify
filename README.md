@@ -99,7 +99,7 @@ serverlessify window revoke --file /var/lib/serverlessify/window.json --window w
 - `revoke` refuses new requests and starts, lets accepted requests finish until the cutoff, and then stops the VM. It cannot be undone.
 - The record is saved as `pending` before the deployment is sent. If the reply is lost, the proxy looks the deployment up by its name, also after a restart. While Azure does not know the deployment, nothing is sent again, callers get `424` and an error is logged.
 - `stopped_at` is written only after the deployment has ended and Azure then reports the VM as deallocated or gone.
-- A window name works once. The deployment name and VM must differ from the previous window. A new window opens only after the previous window has `stopped_at`, or was closed without a start. A `pending` window that Azure does not know blocks new windows until you have checked the resource group yourself and moved the file away.
+- A window name, deployment name and VM work once. Closed windows are kept next to the file as `<file>.<window>.closed`; do not delete them, because they block reused names. A new window opens only after the previous window has `stopped_at`, or was closed without a start. A `pending` window that Azure does not know blocks new windows until you have checked the resource group yourself and renamed the file to `<file>.<window>.closed`.
 - `GET /_serverlessify/status` returns the record as `window`.
 
 ## Build and test

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- **Fixed:** `serverlessify window open` accepted a VM or deployment name from an older window, just not from the last one. A proxy still running for the older window could then stop the new VM. Names now work once.
+
 ## 0.2.0
 
 - **Metadata wake:** `--wake-on-model-metadata` lets an authenticated `GET /model-metadata` start the VM. Callers get `503` with `Retry-After: 5` while it starts.

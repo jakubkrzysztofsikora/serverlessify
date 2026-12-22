@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::error;
 
 use crate::cloud::CloudError;
-use crate::durable::{replace_file, sync_directory, with_suffix};
+use crate::durable::{directory, replace_file, sync_directory, with_suffix};
 
 pub const ACTIVATION_USED_MESSAGE: &str = "This activation was already used; configure a new one";
 pub const WINDOW_CLOSED_MESSAGE: &str = "This activation window is closed";
@@ -80,8 +80,26 @@ fn lock(path: &Path) -> Result<File, String> {
         .map_err(|error| format!("cannot lock {}: {error}", path.display()))
 }
 
+fn archived(path: &Path) -> Result<Vec<Record>, String> {
+    let failed = |error| format!("cannot list the windows of {}: {error}", path.display());
+    let prefix = format!(
+        "{}.",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    );
+    let mut records = Vec::new();
+    for entry in std::fs::read_dir(directory(path)).map_err(failed)? {
+        let entry = entry.map_err(failed)?.path();
+        let name = entry.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with(&prefix) && name.ends_with(".closed") {
+            records.push(load(&entry)?);
+        }
+    }
+    Ok(records)
+}
+
 /// Opens a new window. The previous one is archived next to it and must be finished: released,
-/// or closed without a start.
+/// or closed without a start. Names never return, because an earlier proxy may still run and
+/// would stop a VM it takes for its own.
 pub fn open(
     path: &Path,
     window: &str,
@@ -103,25 +121,23 @@ pub fn open(
     if cutoff <= now || cutoff - now > LONGEST_WINDOW_SECS {
         return Err("the cutoff must be Unix seconds within the next 24 hours".into());
     }
-    let archive = |id: &str| with_suffix(path, &format!(".{id}.closed"));
-    if archive(window).exists() {
-        return Err(format!("window {window} was already used"));
+    let previous = path.exists().then(|| load(path)).transpose()?;
+    if archived(path)?.iter().chain(&previous).any(|earlier| {
+        earlier.window.eq_ignore_ascii_case(window)
+            || earlier.operation_id.eq_ignore_ascii_case(operation_id)
+            || earlier.vm.eq_ignore_ascii_case(vm)
+    }) {
+        return Err("the window, operation or VM name was used before".into());
     }
-    if path.exists() {
-        let previous = load(path)?;
-        if previous.window == window
-            || previous.operation_id == operation_id
-            || previous.vm.eq_ignore_ascii_case(vm)
-        {
-            return Err("a new window needs a new window ID, operation name and VM".into());
-        }
+    if let Some(previous) = previous {
         if !previous.finished(now) {
             return Err(format!(
                 "window {} is not finished; confirm its VM is released first",
                 previous.window
             ));
         }
-        std::fs::rename(path, archive(&previous.window))
+        let archive = with_suffix(path, &format!(".{}.closed", previous.window));
+        std::fs::rename(path, archive)
             .and_then(|()| sync_directory(path))
             .map_err(|error| format!("cannot archive {}: {error}", path.display()))?;
     }
@@ -155,7 +171,7 @@ pub fn revoke(path: &Path, window: &str) -> Result<Record, String> {
 /// under the lock, so an outdated process can neither reopen a window nor move its cutoff.
 pub struct Window {
     pub path: PathBuf,
-    /// Names can return in a later window, so a worker is bound to the one it was started for.
+    /// The only window this worker may use
     pub window: String,
     pub vm: String,
     pub operation_id: String,
@@ -358,10 +374,24 @@ pub(crate) mod tests {
         );
 
         revoke(&path, "w2").unwrap();
-        assert!(open(&path, "w1", "/vm-c", "dep-c", cutoff).is_err());
+        for (window, vm, operation) in [
+            ("W1", "/vm-c", "dep-c"),
+            ("w3", "/VM-A", "dep-c"),
+            ("w3", "/vm-c", "Dep-A"),
+        ] {
+            let error = open(&path, window, vm, operation, cutoff).unwrap_err();
+            assert!(error.contains("used before"), "{error}");
+        }
         open(&path, "w3", "/vm-c", "dep-c", cutoff).unwrap();
-        std::fs::write(&path, "{").unwrap();
+        revoke(&path, "w3").unwrap();
+        let damaged = with_suffix(&path, ".w1.closed");
+        let intact = std::fs::read(&damaged).unwrap();
+        std::fs::write(&damaged, "{").unwrap();
         assert!(open(&path, "w4", "/vm-d", "dep-d", cutoff).is_err());
+        std::fs::write(&damaged, intact).unwrap();
+        open(&path, "w4", "/vm-d", "dep-d", cutoff).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        assert!(open(&path, "w5", "/vm-e", "dep-e", cutoff).is_err());
     }
 
     #[tokio::test]
@@ -400,14 +430,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_worker_from_an_earlier_window_cannot_use_a_later_one_with_the_same_names() {
+    async fn a_worker_from_another_window_with_the_same_names_changes_nothing() {
         let (path, stale) = opened(600);
         assert!(stale.admit().is_ok());
-        revoke(&path, "w1").unwrap();
-        let cutoff = now_epoch() + 900;
-        open(&path, "w2", "/vm-b", "dep-b", cutoff).unwrap();
-        revoke(&path, "w2").unwrap();
-        let later = open(&path, "w3", "/vm-a", "dep-a", cutoff).unwrap();
+        edit(&path, |record| record.window = "w3".to_owned());
+        let later = load(&path).unwrap();
 
         let sends = AtomicUsize::new(0);
         let send = || async {
