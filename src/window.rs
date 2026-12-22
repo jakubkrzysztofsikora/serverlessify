@@ -97,9 +97,9 @@ fn archived(path: &Path) -> Result<Vec<Record>, String> {
     Ok(records)
 }
 
-/// Opens a new window. The previous one is archived next to it and must be finished: released,
-/// or closed without a start. Names never return, because an earlier proxy may still run and
-/// would stop a VM it takes for its own.
+/// Opens a new window and archives the previous one next to it. Every earlier window must be
+/// finished: released, or closed without a start. Names never return, because an earlier proxy
+/// may still run and would stop a VM it takes for its own.
 pub fn open(
     path: &Path,
     window: &str,
@@ -122,20 +122,22 @@ pub fn open(
         return Err("the cutoff must be Unix seconds within the next 24 hours".into());
     }
     let previous = path.exists().then(|| load(path)).transpose()?;
-    if archived(path)?.iter().chain(&previous).any(|earlier| {
+    let mut earlier = archived(path)?;
+    earlier.extend(previous.clone());
+    if earlier.iter().any(|earlier| {
         earlier.window.eq_ignore_ascii_case(window)
             || earlier.operation_id.eq_ignore_ascii_case(operation_id)
             || earlier.vm.eq_ignore_ascii_case(vm)
     }) {
         return Err("the window, operation or VM name was used before".into());
     }
+    if let Some(unfinished) = earlier.iter().find(|earlier| !earlier.finished(now)) {
+        return Err(format!(
+            "window {} is not finished; its start or VM is not settled",
+            unfinished.window
+        ));
+    }
     if let Some(previous) = previous {
-        if !previous.finished(now) {
-            return Err(format!(
-                "window {} is not finished; confirm its VM is released first",
-                previous.window
-            ));
-        }
         let archive = with_suffix(path, &format!(".{}.closed", previous.window));
         std::fs::rename(path, archive)
             .and_then(|()| sync_directory(path))
@@ -392,6 +394,23 @@ pub(crate) mod tests {
         open(&path, "w4", "/vm-d", "dep-d", cutoff).unwrap();
         std::fs::write(&path, "{").unwrap();
         assert!(open(&path, "w5", "/vm-e", "dep-e", cutoff).is_err());
+    }
+
+    #[test]
+    fn moving_an_unsettled_window_aside_does_not_allow_a_new_one() {
+        for start in [Start::Pending, Start::Accepted] {
+            let (path, _) = opened(600);
+            edit(&path, |record| {
+                (record.start, record.revoked, record.cutoff) = (start, true, 1);
+            });
+            let aside = with_suffix(&path, ".w1.closed");
+            std::fs::rename(&path, &aside).unwrap();
+            let next = || open(&path, "w2", "/vm-b", "dep-b", now_epoch() + 600);
+            assert!(next().unwrap_err().contains("w1 is not finished"));
+            assert!(!path.exists());
+            edit(&aside, |record| record.stopped_at = Some(1));
+            next().unwrap();
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed:** a window whose start is unresolved keeps blocking new windows after its file was renamed. The 0.2.1 README wrongly suggested that rename.
+
 ## 0.2.1
 
 - **Fixed:** `serverlessify window open` accepted a VM or deployment name from an older window, just not from the last one. A proxy still running for the older window could then stop the new VM. Names now work once.
