@@ -54,7 +54,7 @@ The example uses plain HTTP. Keep both network hops private or protect them with
 
 - `--wake-on-model-metadata` (`SERVERLESSIFY_WAKE_ON_MODEL_METADATA`, off by default) adds one exception: authenticated `GET /model-metadata` can start the VM and reset its idle timer. It requires `--wake-on-completions-only` and a nonblank `--proxy-token`, even on loopback. Send `x-serverlessify-proxy-token` on each request. While the VM starts, the proxy returns `503` with `Retry-After: 5`; retry after five seconds to get the upstream metadata once ready. `HEAD`, trailing slashes, health checks and model discovery remain passive.
 
-- `--daily-limit-hours` (default `2`, `0` disables) caps how long the VM may be on per UTC day. Billed time counts from an accepted power-on until the VM is confirmed stopped. At the limit the proxy stops a running VM, even with requests in flight, and answers `503 Daily VM limit of 2h00m reached…` until `00:00 UTC`. `--daily-state-file` keeps the day's usage across proxy restarts; without it a restart resets the count. `GET /_serverlessify/status` reports `daily_limit_secs`, `daily_used_secs` and `daily_remaining_secs`.
+- `--daily-limit-hours` (default `2`, `0` disables) caps how long the VM may be on per UTC day. Billed time counts from an accepted power-on until the VM is confirmed stopped. At the limit the proxy stops a running VM, even with requests in flight, and answers `503 Daily VM limit of 2h00m reached…` until `00:00 UTC`. `--daily-state-file` keeps the day's usage across proxy restarts; without it a restart resets the count. If that file cannot be read, the proxy refuses starts until you repair or remove it and restart. `GET /_serverlessify/status` reports `daily_limit_secs`, `daily_used_secs` and `daily_remaining_secs`.
 
 - `--fallback-url` (env `SERVERLESSIFY_FALLBACK_URL`) is a comma-separated ordered chain of OpenAI-compatible base URLs used when the VM cannot be used: the provider reports `out_of_stock` on power-on, or the daily limit is reached. Each entry is tried left-to-right; transport failures and non-2xx responses advance to the next. `--fallback-model` replaces the request's `model` on every entry; `--fallback-bearer` is the only credential sent (the client's key and the VM bearer are never forwarded). The sender follows Modal 303/307/308 attempt redirects for up to 900 seconds per entry, then relays the ready response. Streaming clients first get a status note, then the fallback's stream. Fallback answers carry `x-serverlessify-fallback: 1` and `x-serverlessify-fallback-index` (0-based). Other failures (health timeout, API errors) are not rerouted.
 
@@ -65,7 +65,7 @@ The example uses plain HTTP. Keep both network hops private or protect them with
 - `--strict-upstream` (`SERVERLESSIFY_STRICT_UPSTREAM`, off by default) is for a private model behind another gateway. It requires `--wake-on-completions-only` and nonblank `--upstream-bearer` and `--proxy-token` values, and refuses fallbacks and `--admin-token`.
   - The VM is ready only when `--health-path` answers `200` to the upstream bearer, without a redirect. Choose a path that checks the bearer: vLLM protects `/v1/models` but not `/health`.
   - While the VM starts, every waking request gets `503` with `Retry-After: 5`, including streams. No progress text is added.
-  - A refused upstream bearer or a used Azure deployment gets `424`. Retrying does not help; the configuration must change.
+  - A refused upstream bearer, a used Azure deployment or a closed activation window gets `424`. Retrying does not help; the configuration must change.
   - The upstream receives only `Accept`, `Accept-Encoding`, `Content-Length`, `Content-Type`, `traceparent`, `tracestate`, `X-Request-Id` and the upstream bearer. Requests with a query string get `400`.
 
 Scaleway's guest state `stopped in place` still incurs compute charges. The proxy uses API `poweroff` to release compute; storage and reserved IP charges may remain.
@@ -76,10 +76,31 @@ Scaleway requires `SCW_SECRET_KEY`, `SCW_ZONE`, and `SCW_SERVER_ID`. Azure requi
 
 The proxy needs permission to read VM status and public IP, start the VM, and deallocate it.
 
-Azure can also run without a client secret and without starting the VM directly. `--strict-upstream` on Azure requires both options:
+Azure can also run without a client secret and without starting the VM directly. `--strict-upstream` on Azure requires all of these options:
 
 - `--azure-managed-identity` (`SERVERLESSIFY_AZURE_MANAGED_IDENTITY`) signs in as the user-assigned identity in `AZURE_CLIENT_ID` through the VM metadata service. `AZURE_TENANT_ID` is not needed, and a configured `AZURE_CLIENT_SECRET` stops the proxy from starting. There is no other sign-in to fall back to.
-- `--azure-deployment-name` and `--azure-deployment-file` create the VM through one resource-manager deployment instead of starting it. The file holds the deployment request body in `Incremental` mode. Each name works once: after the VM stops, prepare a new deployment, VM name and target before the next wake. This needs permission to write that deployment and the resources in it instead of permission to start the VM. The VM is not deallocated while Azure is still creating it, because Azure ignores that request and keeps billing.
+- `--azure-deployment-name` and `--azure-deployment-file` create the VM through one resource-manager deployment instead of starting it. The file holds the deployment request body in `Incremental` mode. Each name works once: after the VM stops, prepare a new deployment, VM name and target before the next wake. This needs permission to write that deployment and the resources in it instead of permission to start the VM. The VM is not deallocated while Azure is still creating it, because Azure ignores that request and keeps billing. These options require `--strict-upstream`.
+- `--window-file` (`SERVERLESSIFY_WINDOW_FILE`) names the record that permits that one start. Without a readable record that matches the VM and deployment name, the proxy starts nothing.
+
+### Activation windows
+
+An activation window permits one start of one VM until one cutoff. Keep its file on a local disk that survives restarts.
+
+```bash
+serverlessify window open --file /var/lib/serverlessify/window.json \
+  --window w-2026-01-05 --operation dep-w-2026-01-05 --cutoff 1767628800 \
+  --vm /subscriptions/SUB/resourceGroups/GROUP/providers/Microsoft.Compute/virtualMachines/vm-w-2026-01-05
+serverlessify window show --file /var/lib/serverlessify/window.json
+serverlessify window revoke --file /var/lib/serverlessify/window.json --window w-2026-01-05
+```
+
+- The cutoff is in Unix seconds, at most 24 hours ahead, and cannot be changed. At the cutoff, running requests end with an error and the VM is stopped, also after a proxy restart.
+- A start is refused when less than `--cold-start-timeout-secs` is left before the cutoff or in the daily limit.
+- `revoke` refuses new requests and starts, lets accepted requests finish until the cutoff, and then stops the VM. It cannot be undone.
+- The record is saved as `pending` before the deployment is sent. If the reply is lost, the proxy looks the deployment up by its name, also after a restart. While Azure does not know the deployment, nothing is sent again, callers get `424` and an error is logged.
+- `stopped_at` is written only after the deployment has ended and Azure then reports the VM as deallocated or gone.
+- A new window needs a new window name, deployment name and VM. It opens only after the previous window has `stopped_at`, or was closed without a start. A `pending` window that Azure does not know blocks new windows until you have checked the resource group yourself and moved the file away.
+- `GET /_serverlessify/status` returns the record as `window`.
 
 ## Build and test
 

@@ -1,9 +1,10 @@
 use super::{
-    handle_proxy, handle_register, handle_status, run_proxy, spawn_idle_watcher, upstream_client,
-    AppState, ColdStartUx, LifecycleState, ProxyConfig, RegisterPayload,
+    cut_at, handle_proxy, handle_register, handle_status, run_proxy, spawn_idle_watcher,
+    upstream_client, AppState, ColdStartUx, LifecycleState, ProxyConfig, RegisterPayload,
 };
 use crate::budget::DailyBudget;
 use crate::cloud::{CloudError, CloudProvider, VmState};
+use crate::window::{self, tests::edit, Record, Start, Window};
 use async_trait::async_trait;
 use axum::{
     body::Body,
@@ -15,6 +16,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::{
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -179,6 +181,7 @@ fn test_state_with_proxy_token(
         ux: ColdStartUx::default(),
         budget: DailyBudget::disabled(),
         fallback_keepalive_idle: Duration::from_secs(900),
+        window: None,
     })
 }
 
@@ -1193,6 +1196,272 @@ async fn a_used_activation_is_a_final_error_and_is_submitted_no_more() {
     assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
 }
 
+const WINDOW_PATHS: [(&str, &str); 3] = [
+    ("GET", "/model-metadata"),
+    ("POST", "/v1/completions"),
+    ("GET", "/v1/models"),
+];
+
+fn open_window(cutoff_in: u64, start_secs: u64) -> (PathBuf, Arc<Window>) {
+    let path = window::tests::temp_file();
+    let cutoff = window::now_epoch() + cutoff_in;
+    window::open(&path, "w1", "/vm-a", "dep-a", cutoff).unwrap();
+    let window = Window {
+        path: path.clone(),
+        vm: "/vm-a".to_owned(),
+        operation_id: "dep-a".to_owned(),
+        start_secs,
+    };
+    (path, Arc::new(window))
+}
+
+fn window_state(
+    provider: &Arc<TestProvider>,
+    target_url: &str,
+    cutoff_in: u64,
+) -> (PathBuf, Arc<AppState>) {
+    let (path, window) = open_window(cutoff_in, 0);
+    let mut state = strict_state(Arc::clone(provider), target_url);
+    let inner = Arc::get_mut(&mut state).unwrap();
+    inner.window = Some(window);
+    inner.idle_timeout = Duration::from_secs(600);
+    (path, state)
+}
+
+/// Text completions send one chunk and wait for the release; chat completions never answer.
+async fn start_slow_upstream() -> (String, Arc<Notify>) {
+    let release = Arc::new(Notify::new());
+    let gate = Arc::clone(&release);
+    let stream = move || {
+        let gate = Arc::clone(&gate);
+        let last = futures_util::stream::once(async move {
+            gate.notified().await;
+            Ok::<_, std::convert::Infallible>("last")
+        });
+        async { Body::from_stream(futures_util::stream::iter([Ok("first ")]).chain(last)) }
+    };
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/v1/completions", post(stream))
+        .route("/v1/chat/completions", post(std::future::pending::<String>));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{address}"), release)
+}
+
+#[tokio::test]
+async fn a_window_that_is_not_open_refuses_every_request_and_starts_nothing() {
+    let (target_url, upstream) = start_strict_upstream(200).await;
+    let closed: [fn(&mut Record); 5] = [
+        |record| record.revoked = true,
+        |record| record.cutoff = 1,
+        |record| record.stopped_at = Some(1),
+        |record| record.operation_id = "dep-b".to_owned(),
+        |record| record.cutoff = window::now_epoch(),
+    ];
+    for lifecycle in [LifecycleState::Stopped, LifecycleState::Running] {
+        let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+        let (path, state) = window_state(&provider, &target_url, 600);
+        *state.lifecycle.lock().await = lifecycle;
+        let refused = (StatusCode::FAILED_DEPENDENCY, false);
+        for change in closed {
+            let open = std::fs::read(&path).unwrap();
+            edit(&path, change);
+            for (method, target) in WINDOW_PATHS {
+                assert_eq!(strict_call(&state, method, target).await, refused);
+            }
+            std::fs::write(&path, open).unwrap();
+        }
+        std::fs::write(&path, "{").unwrap();
+        for (method, target) in WINDOW_PATHS {
+            assert_eq!(strict_call(&state, method, target).await, refused);
+        }
+        assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+        assert!(upstream.seen.lock().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn too_little_daily_time_or_an_unreadable_budget_starts_nothing() {
+    let (target_url, _) = start_strict_upstream(200).await;
+    let now = AppState::now_epoch();
+    let broken = window::tests::temp_file();
+    std::fs::write(&broken, "{").unwrap();
+    for (budget, starts) in [
+        (DailyBudget::with_used(1.0, 3_541, now), 0),
+        (DailyBudget::new(1.0, Some(broken), now), 0),
+        (DailyBudget::with_used(1.0, 3_000, now), 1),
+    ] {
+        let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+        let (_, mut state) = window_state(&provider, &target_url, 600);
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.budget = budget;
+        inner.cold_start_timeout = Duration::from_secs(60);
+        let (status, _) = strict_call(&state, "POST", "/v1/completions").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        until_settled(&state).await;
+        assert_eq!(provider.start_calls.load(Ordering::SeqCst), starts);
+        let label = state.lifecycle_label().await.as_str();
+        assert_eq!(label, if starts == 0 { "stopped" } else { "running" });
+    }
+}
+
+async fn until_settled(state: &Arc<AppState>) {
+    while state.lifecycle_label().await.as_str() == "starting" {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_unresolved_start_is_a_final_error_but_a_known_one_is_worth_retrying() {
+    let (target_url, _) = start_strict_upstream(200).await;
+    let provider = Arc::new(TestProvider::new(VmState::Unknown, false, false));
+    let (path, state) = window_state(&provider, &target_url, 600);
+    *state.lifecycle.lock().await = LifecycleState::Uncertain;
+    for (start, expected) in [
+        (Start::Pending, (StatusCode::FAILED_DEPENDENCY, false)),
+        (Start::Accepted, (StatusCode::SERVICE_UNAVAILABLE, true)),
+    ] {
+        edit(&path, |record| record.start = start);
+        assert_eq!(
+            strict_call(&state, "POST", "/v1/completions").await,
+            expected
+        );
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-serverlessify-proxy-token",
+        "proxy-token".parse().unwrap(),
+    );
+    let response = handle_status(State(Arc::clone(&state)), headers).await;
+    let body = axum::body::to_bytes(response.into_body(), 4096).await;
+    let status: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+    assert_eq!(status["window"]["operation_id"], "dep-a");
+    assert_eq!(status["window"]["start"], "accepted");
+}
+
+#[tokio::test]
+async fn work_cut_by_the_cutoff_never_looks_complete_and_the_vm_stops() {
+    let (target_url, _release) = start_slow_upstream().await;
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    let (_, state) = window_state(&provider, &target_url, 2);
+    *state.lifecycle.lock().await = LifecycleState::Running;
+    let unanswered = tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { strict_call(&state, "POST", "/v1/chat/completions").await }
+    });
+    let request = authenticated_request("POST", "/v1/completions");
+    let streamed = handle_proxy(State(Arc::clone(&state)), request).await;
+    assert_eq!(streamed.status(), StatusCode::OK);
+    let streamed = tokio::spawn(axum::body::to_bytes(streamed.into_body(), 1024));
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 0);
+    assert!(!streamed.is_finished() && !unanswered.is_finished());
+
+    until(&state, "stopped").await;
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 1);
+    assert!(streamed.await.unwrap().is_err());
+    assert_eq!(
+        unanswered.await.unwrap(),
+        (StatusCode::FAILED_DEPENDENCY, false)
+    );
+}
+
+#[tokio::test]
+async fn a_body_that_never_pauses_still_ends_with_an_error_at_the_deadline() {
+    let endless = futures_util::stream::repeat_with(|| {
+        Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_static(b"x"))
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(30);
+    let chunks: Vec<_> = cut_at(endless, deadline).collect().await;
+    assert!(chunks.len() > 1);
+    assert!(chunks[..chunks.len() - 1].iter().all(Result::is_ok));
+    assert!(chunks.last().unwrap().is_err());
+
+    let short = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(
+        axum::body::Bytes::from_static(b"x"),
+    )]);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let chunks: Vec<_> = cut_at(short, deadline).collect().await;
+    assert!(chunks.len() == 1 && chunks[0].is_ok());
+}
+
+#[tokio::test]
+async fn revoking_lets_accepted_work_finish_and_then_stops_the_vm() {
+    let (target_url, release) = start_slow_upstream().await;
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    let (path, state) = window_state(&provider, &target_url, 600);
+    *state.lifecycle.lock().await = LifecycleState::Running;
+    let request = authenticated_request("POST", "/v1/completions");
+    let accepted = handle_proxy(State(Arc::clone(&state)), request).await;
+    window::revoke(&path, "w1").unwrap();
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        strict_call(&state, "POST", "/v1/completions").await,
+        (StatusCode::FAILED_DEPENDENCY, false)
+    );
+
+    release.notify_one();
+    let body = axum::body::to_bytes(accepted.into_body(), 1024).await;
+    assert_eq!(&body.unwrap()[..], b"first last");
+    until(&state, "stopped").await;
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_start_that_is_not_ready_by_the_cutoff_ends_with_a_stopped_vm() {
+    let (target_url, _) = start_strict_upstream(503).await;
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let (_, mut state) = window_state(&provider, &target_url, 2);
+    Arc::get_mut(&mut state).unwrap().cold_start_timeout = Duration::from_secs(60);
+    strict_call(&state, "POST", "/v1/completions").await;
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state.lifecycle_label().await.as_str(), "starting");
+    until(&state, "stopped").await;
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_proxy_restarted_after_the_cutoff_stops_the_vm_and_serves_nothing() {
+    let (target_url, upstream) = start_strict_upstream(200).await;
+    let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen = free.local_addr().unwrap();
+    drop(free);
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    let (path, window) = open_window(600, 60);
+    edit(&path, |record| {
+        (record.start, record.cutoff) = (Start::Accepted, window::now_epoch() - 1);
+    });
+    let mut config = test_proxy_config(Arc::clone(&provider), listen);
+    config.target_url = target_url;
+    config.strict_upstream = true;
+    config.wake_on_completions_only = true;
+    config.upstream_bearer = Some("runtime-token".to_owned());
+    config.proxy_token = Some("proxy-token".to_owned());
+    config.window = Some(window);
+    let proxy = tokio::spawn(async move { run_proxy(config).await.map_err(|e| e.to_string()) });
+    tokio::time::timeout(Duration::from_secs(3), provider.stop_started.notified())
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = client
+        .post(format!("http://{listen}/v1/completions"))
+        .header("x-serverlessify-proxy-token", "proxy-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FAILED_DEPENDENCY);
+    assert!(upstream.seen.lock().await.is_empty());
+    assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+    proxy.abort();
+}
+
 #[tokio::test]
 async fn strict_mode_refuses_unsafe_settings_before_provider_lookup() {
     type Change = fn(&mut ProxyConfig);
@@ -1786,6 +2055,7 @@ fn test_proxy_config(provider: Arc<TestProvider>, listen: std::net::SocketAddr) 
         fallback_keepalive_secs: 0,
         fallback_keepalive_idle_secs: 900,
         provider,
+        window: None,
     }
 }
 

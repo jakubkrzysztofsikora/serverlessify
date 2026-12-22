@@ -314,6 +314,7 @@ fn base_state(vm: Arc<FakeVm>, target_url: &str, lifecycle: LifecycleState) -> A
         },
         budget: DailyBudget::disabled(),
         fallback_keepalive_idle: Duration::from_secs(900),
+        window: None,
     }
 }
 

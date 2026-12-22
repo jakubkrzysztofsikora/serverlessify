@@ -15,13 +15,17 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex as StdMutex, MutexGuard,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch, Mutex, Notify, RwLock};
 use tracing::{debug, error, info, warn};
 
 use crate::budget::{DailyBudget, LIMIT_REFUSAL_PREFIX};
 use crate::cloud::{CloudError, CloudProvider, VmState};
+use crate::window::{
+    now_epoch, Start, Window, ACTIVATION_USED_MESSAGE, START_UNRESOLVED_MESSAGE,
+    WINDOW_CLOSED_MESSAGE, WINDOW_UNREADABLE_MESSAGE,
+};
 
 mod progress;
 mod sse;
@@ -50,6 +54,8 @@ pub struct ProxyConfig {
     /// Seconds a fallback stays keep-alive after its last client request.
     pub fallback_keepalive_idle_secs: u64,
     pub provider: Arc<dyn CloudProvider>,
+    /// Limits a one-time VM to one start and one cutoff.
+    pub window: Option<Arc<Window>>,
 }
 
 enum LifecycleState {
@@ -85,6 +91,7 @@ struct AppState {
     budget: DailyBudget,
     /// How long a used fallback keeps receiving keep-alive pings.
     fallback_keepalive_idle: Duration,
+    window: Option<Arc<Window>>,
 }
 
 struct Fallback {
@@ -137,7 +144,6 @@ enum Probe {
 }
 
 const UPSTREAM_REFUSED_MESSAGE: &str = "The upstream refused the proxy's credential";
-const ACTIVATION_USED_MESSAGE: &str = "This activation was already used; configure a new one";
 const VM_STARTING_MESSAGE: &str = "The VM is starting.";
 const STRICT_REQUEST_HEADERS: [&str; 7] = [
     "accept",
@@ -224,10 +230,7 @@ impl Drop for InFlightGuard {
 
 impl AppState {
     fn now_epoch() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
+        now_epoch()
     }
 
     fn touch_activity(&self) {
@@ -329,6 +332,13 @@ impl AppState {
         }
     }
 
+    fn start_is_unresolved(&self) -> bool {
+        self.window
+            .as_ref()
+            .and_then(|window| window.record().ok())
+            .is_some_and(|record| record.start == Start::Pending)
+    }
+
     /// Admit work under the lifecycle lock. Only the transition from Stopped owns a boot task.
     fn admit_start(self: &Arc<Self>, lifecycle: &mut LifecycleState) -> Result<(), String> {
         if matches!(
@@ -341,7 +351,9 @@ impl AppState {
             return Err(message);
         }
         if matches!(lifecycle, LifecycleState::Uncertain) {
-            return Err(if self.ux.strict {
+            return Err(if self.start_is_unresolved() {
+                START_UNRESOLVED_MESSAGE
+            } else if self.ux.strict {
                 VM_STARTING_MESSAGE
             } else {
                 "VM state is uncertain; refusing request"
@@ -364,19 +376,20 @@ impl AppState {
             self.begin_cold_start();
             let state = Arc::clone(self);
             tokio::spawn(async move {
-                let boot_result = match tokio::time::timeout(
-                    state.cold_start_timeout,
-                    state.perform_cold_start(),
-                )
-                .await
-                {
+                let limit = state.cold_start_timeout;
+                let limit = match &state.window {
+                    Some(window) => limit.min(window.time_left()),
+                    None => limit,
+                };
+                let boot = tokio::time::timeout(limit, state.perform_cold_start());
+                let boot_result = match boot.await {
                     Ok(result) => result,
                     Err(_) => Err("Cold start timed out".to_owned()),
                 };
                 state.finish_cold_start(boot_result.is_ok());
                 let next = match &boot_result {
                     Ok(()) => LifecycleState::Running,
-                    Err(message) if message == OUT_OF_STOCK_MESSAGE => LifecycleState::Stopped,
+                    Err(message) if fallback_eligible(message) => LifecycleState::Stopped,
                     Err(message) if message == ACTIVATION_USED_MESSAGE => LifecycleState::Spent,
                     Err(message) if message == UPSTREAM_REFUSED_MESSAGE => {
                         LifecycleState::Unready { refused: true }
@@ -465,14 +478,15 @@ impl AppState {
             }
             VmState::Stopped | VmState::StoppedAllocated => {
                 self.advance_phase(ColdStartPhase::PoweringOn);
-                self.provider.start_vm().await.map_err(|e| {
-                    if is_out_of_stock(&e) {
-                        OUT_OF_STOCK_MESSAGE.to_owned()
-                    } else if matches!(e, CloudError::ActivationUsed) {
-                        ACTIVATION_USED_MESSAGE.to_owned()
-                    } else {
-                        format!("Failed to start VM: {e}")
-                    }
+                if self.window.is_some() {
+                    let needed = self.cold_start_timeout.as_secs();
+                    self.budget.reserve(Self::now_epoch(), needed)?;
+                }
+                self.provider.start_vm().await.map_err(|e| match e {
+                    e if is_out_of_stock(&e) => OUT_OF_STOCK_MESSAGE.to_owned(),
+                    CloudError::ActivationUsed => ACTIVATION_USED_MESSAGE.to_owned(),
+                    CloudError::Window(message) => message.to_owned(),
+                    e => format!("Failed to start VM: {e}"),
                 })?;
             }
             VmState::Stopping => return Err("VM is stopping; refusing to start".to_owned()),
@@ -733,6 +747,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         ux,
         budget,
         fallback_keepalive_idle,
+        window: cfg.window,
     });
 
     spawn_idle_watcher(Arc::clone(&state), Duration::from_secs(15));
@@ -761,7 +776,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
 fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
     enum IdleAction {
         None,
-        Stop { over_budget: bool },
+        Stop { reason: &'static str },
         Reconcile,
     }
 
@@ -778,12 +793,20 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                     LifecycleState::Uncertain => IdleAction::Reconcile,
                     LifecycleState::Running | LifecycleState::Unready { .. } => {
                         state.budget.begin_run(now);
-                        let over_budget = state.budget.exhausted(now);
                         let idle = state.idle_stop_blockers.load(Ordering::SeqCst) == 0
                             && state.idle_secs() >= state.idle_timeout.as_secs();
-                        if over_budget || idle {
+                        let busy = state.in_flight.load(Ordering::SeqCst) > 0;
+                        let window_over = state.window.as_ref().is_some_and(|w| w.must_stop(busy));
+                        let reason = if state.budget.exhausted(now) {
+                            Some("Daily limit reached; shutting down VM")
+                        } else if window_over {
+                            Some("Activation window closed; shutting down VM")
+                        } else {
+                            idle.then_some("Idle timeout reached; shutting down VM")
+                        };
+                        if let Some(reason) = reason {
                             *lifecycle = LifecycleState::Stopping;
-                            IdleAction::Stop { over_budget }
+                            IdleAction::Stop { reason }
                         } else if matches!(&*lifecycle, LifecycleState::Unready { .. }) {
                             IdleAction::Reconcile
                         } else {
@@ -817,6 +840,11 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                         }
                         _ => LifecycleState::Uncertain,
                     };
+                    if matches!(next_lifecycle, LifecycleState::Uncertain)
+                        && state.start_is_unresolved()
+                    {
+                        error!("The provider does not know this start; the window stays blocked");
+                    }
                     let release = matches!(next_lifecycle, LifecycleState::Stopping);
                     let reconciled = {
                         let mut lifecycle = state.lifecycle.lock().await;
@@ -842,12 +870,7 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                         }
                     }
                 }
-                IdleAction::Stop { over_budget } => {
-                    let reason = if over_budget {
-                        "Daily limit reached; shutting down VM"
-                    } else {
-                        "Idle timeout reached; shutting down VM"
-                    };
+                IdleAction::Stop { reason } => {
                     info!(
                         idle_secs = state.idle_secs(),
                         in_flight = state.in_flight.load(Ordering::SeqCst),
@@ -1122,6 +1145,10 @@ async fn handle_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         "daily_limit_secs": budget.limit_secs,
         "daily_used_secs": budget.used_secs,
         "daily_remaining_secs": budget.remaining_secs(),
+        "window": state.window.as_ref().map(|window| match window.record() {
+            Ok(record) => serde_json::json!(record),
+            Err(message) => serde_json::json!({ "error": message }),
+        }),
     }))
     .into_response()
 }
@@ -1525,8 +1552,15 @@ fn unavailable(err: &str) -> Response {
         return vm_starting();
     }
     error!(error = %err, "Request unavailable");
-    if matches!(err, UPSTREAM_REFUSED_MESSAGE | ACTIVATION_USED_MESSAGE) {
-        // Clients retry every 5xx, and retrying cannot fix either of these.
+    if matches!(
+        err,
+        UPSTREAM_REFUSED_MESSAGE
+            | ACTIVATION_USED_MESSAGE
+            | WINDOW_CLOSED_MESSAGE
+            | WINDOW_UNREADABLE_MESSAGE
+            | START_UNRESOLVED_MESSAGE
+    ) {
+        // Clients retry every 5xx, and retrying cannot fix any of these.
         return (StatusCode::FAILED_DEPENDENCY, err.to_owned()).into_response();
     }
     let body = if err.starts_with(LIMIT_REFUSAL_PREFIX) || err.starts_with(OUT_OF_STOCK_MESSAGE) {
@@ -1544,6 +1578,10 @@ async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Respo
 
     if state.ux.strict && req.uri().query().is_some() {
         return (StatusCode::BAD_REQUEST, "Query strings are not forwarded").into_response();
+    }
+
+    if let Some(Err(message)) = state.window.as_ref().map(|window| window.admit()) {
+        return unavailable(message);
     }
 
     let metadata_wake = state.ux.wake_on_model_metadata
@@ -1624,13 +1662,50 @@ async fn handle_proxy(State(state): State<Arc<AppState>>, req: Request) -> Respo
         }
     }
 }
+
+/// Ends a response with an error at the deadline, so a cut answer never looks complete.
+fn cut_at<S, E>(
+    body: S,
+    deadline: tokio::time::Instant,
+) -> impl futures_util::Stream<Item = Result<Bytes, axum::BoxError>>
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>>,
+    E: Into<axum::BoxError>,
+{
+    futures_util::stream::unfold(Some(Box::pin(body)), move |body| async move {
+        let mut body = body?;
+        // A timeout alone would let a body that is always ready run past the deadline.
+        let next = if tokio::time::Instant::now() < deadline {
+            tokio::time::timeout_at(deadline, body.next()).await.ok()
+        } else {
+            None
+        };
+        match next {
+            Some(chunk) => Some((chunk?.map_err(Into::into), Some(body))),
+            None => Some((Err(WINDOW_CLOSED_MESSAGE.into()), None)),
+        }
+    })
+}
+
 async fn forward_upstream(
     state: Arc<AppState>,
     guard: InFlightGuard,
     parts: Parts,
     body: UpstreamBody,
 ) -> Response {
-    let upstream_resp = match state.send_upstream(&parts, body, false).await {
+    let deadline = state
+        .window
+        .as_ref()
+        .map(|window| tokio::time::Instant::now() + window.time_left());
+    let sending = state.send_upstream(&parts, body, false);
+    let sent = match deadline {
+        Some(deadline) => match tokio::time::timeout_at(deadline, sending).await {
+            Ok(sent) => sent,
+            Err(_) => return unavailable(WINDOW_CLOSED_MESSAGE),
+        },
+        None => sending.await,
+    };
+    let upstream_resp = match sent {
         Ok(resp) => resp,
         Err(UpstreamSendError {
             error,
@@ -1678,8 +1753,12 @@ async fn forward_upstream(
         .inspect(move |_| {
             let _ = &guard;
         });
+    let body = match deadline {
+        Some(deadline) => Body::from_stream(cut_at(stream, deadline)),
+        None => Body::from_stream(stream),
+    };
     resp_builder
-        .body(Body::from_stream(stream))
+        .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 

@@ -24,6 +24,17 @@ pub enum CloudError {
 
     #[error("the VM is still being created and cannot be released yet")]
     StillCreating,
+
+    #[error("{0}")]
+    Window(&'static str),
+}
+
+impl CloudError {
+    /// The provider answered and did not take the request. Timeouts and conflicts prove nothing.
+    pub fn is_rejection(&self) -> bool {
+        matches!(self, Self::Api { status, .. }
+            if (400..500).contains(status) && !matches!(status, 408 | 409))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

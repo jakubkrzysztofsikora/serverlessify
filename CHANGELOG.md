@@ -1,0 +1,8 @@
+# Changelog
+
+## 0.2.0
+
+- **Metadata wake:** `--wake-on-model-metadata` lets an authenticated `GET /model-metadata` start the VM. Callers get `503` with `Retry-After: 5` while it starts.
+- **Strict upstream:** `--strict-upstream` requires an authenticated `200` before the VM counts as ready and sends only a fixed set of headers upstream. On Azure it signs in with a managed identity and creates the VM through one named deployment.
+- **Activation windows:** `serverlessify window` permits one start of a one-time Azure VM until a fixed cutoff. The record survives restarts and lost replies.
+- **Changed:** if the `--daily-state-file` exists but cannot be read, the proxy refuses starts. Before, it silently reset the day's usage to zero.

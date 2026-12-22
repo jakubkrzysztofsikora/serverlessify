@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tracing::warn;
+use tracing::{error, warn};
+
+use crate::durable::replace_file;
 
 const DAY_SECS: u64 = 86_400;
 
@@ -12,6 +14,9 @@ pub const LIMIT_REFUSAL_PREFIX: &str = "Daily VM limit";
 pub struct DailyBudget {
     limit_secs: Option<u64>,
     state_file: Option<PathBuf>,
+    /// The saved usage exists but cannot be read, so nothing is known to be left. The file is
+    /// kept as it is; otherwise the next restart would trust it again.
+    unreadable: bool,
     inner: Mutex<Inner>,
 }
 
@@ -53,6 +58,7 @@ impl DailyBudget {
         Self {
             limit_secs: None,
             state_file: None,
+            unreadable: false,
             inner: Mutex::new(Inner {
                 day: 0,
                 used_secs: 0,
@@ -65,11 +71,19 @@ impl DailyBudget {
     pub fn new(limit_hours: f64, state_file: Option<PathBuf>, now: u64) -> Self {
         let limit_secs = (limit_hours.is_finite() && limit_hours > 0.0)
             .then(|| (limit_hours * 3600.0).round() as u64);
-        let saved = state_file
-            .as_ref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|text| serde_json::from_str::<Saved>(&text).ok());
-        let inner = match saved {
+        let saved = match state_file.as_ref().map(std::fs::read_to_string) {
+            None => Ok(None),
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Some(Err(error)) => Err(error.to_string()),
+            Some(Ok(text)) => serde_json::from_str::<Saved>(&text)
+                .map(Some)
+                .map_err(|error| error.to_string()),
+        };
+        let unreadable = limit_secs.is_some() && saved.is_err();
+        if let (Err(error), Some(path)) = (&saved, &state_file) {
+            error!(path = %path.display(), %error, "The saved daily usage cannot be read");
+        }
+        let inner = match saved.ok().flatten() {
             Some(saved) => Inner {
                 day: saved.day,
                 used_secs: saved.used_secs,
@@ -86,6 +100,7 @@ impl DailyBudget {
         Self {
             limit_secs,
             state_file,
+            unreadable,
             inner: Mutex::new(inner),
         }
     }
@@ -144,6 +159,31 @@ impl DailyBudget {
         }
     }
 
+    /// Starts counting before a start is sent and fails unless enough time is left and the
+    /// reservation is saved.
+    pub fn reserve(&self, now: u64, needed_secs: u64) -> Result<(), String> {
+        if let Some(message) = self.refusal(now) {
+            return Err(message);
+        }
+        let mut inner = self.lock();
+        Self::settle(&mut inner, now);
+        let left = self
+            .limit_secs
+            .map(|limit| limit.saturating_sub(inner.used_secs));
+        if left.is_some_and(|left| left < needed_secs) {
+            return Err(format!(
+                "{LIMIT_REFUSAL_PREFIX} leaves too little time for a start today."
+            ));
+        }
+        inner.running_since.get_or_insert(now);
+        if self.persist(&inner) {
+            Ok(())
+        } else {
+            inner.running_since = None;
+            Err(format!("{LIMIT_REFUSAL_PREFIX} usage cannot be saved."))
+        }
+    }
+
     pub fn end_run(&self, now: u64) {
         let mut inner = self.lock();
         Self::settle(&mut inner, now);
@@ -176,6 +216,11 @@ impl DailyBudget {
     pub fn refusal(&self, now: u64) -> Option<String> {
         let snapshot = self.snapshot(now);
         let limit = snapshot.limit_secs?;
+        if self.unreadable {
+            return Some(format!(
+                "{LIMIT_REFUSAL_PREFIX} usage cannot be read. Repair or remove its file and restart the proxy."
+            ));
+        }
         if snapshot.used_secs < limit {
             return None;
         }
@@ -187,9 +232,12 @@ impl DailyBudget {
         ))
     }
 
-    fn persist(&self, inner: &Inner) {
+    fn persist(&self, inner: &Inner) -> bool {
+        if self.unreadable {
+            return false;
+        }
         let Some(path) = &self.state_file else {
-            return;
+            return true;
         };
         let saved = Saved {
             day: inner.day,
@@ -197,14 +245,13 @@ impl DailyBudget {
             running_since: inner.running_since,
             settled_at: inner.settled_at,
         };
-        let tmp = path.with_extension("tmp");
         let written = serde_json::to_vec(&saved)
             .map_err(std::io::Error::other)
-            .and_then(|bytes| std::fs::write(&tmp, bytes))
-            .and_then(|()| std::fs::rename(&tmp, path));
-        if let Err(error) = written {
+            .and_then(|bytes| replace_file(path, &bytes));
+        if let Err(error) = &written {
             warn!(path = %path.display(), %error, "Could not persist daily usage");
         }
+        written.is_ok()
     }
 }
 
@@ -288,14 +335,45 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_state_file_starts_from_zero() {
-        let dir = std::env::temp_dir().join(format!("sl-budget-bad-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("usage.json");
-        std::fs::write(&file, "not json").unwrap();
+    fn an_unreadable_state_file_refuses_starts_across_restarts_until_it_is_removed() {
+        let (dir, file) = temp_state("bad");
+        for content in ["", "not json", r#"{"day": 20000}"#] {
+            std::fs::write(&file, content).unwrap();
+            for _ in 0..2 {
+                let budget = DailyBudget::new(2.0, Some(file.clone()), DAY0);
+                assert!(budget.refusal(DAY0).unwrap().contains("cannot be read"));
+                assert!(budget.reserve(DAY0, 0).is_err());
+                budget.begin_run(DAY0);
+                budget.checkpoint(DAY0 + 60);
+                budget.end_run(DAY0 + 90);
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+            let unlimited = DailyBudget::new(0.0, Some(file.clone()), DAY0);
+            assert!(unlimited.reserve(DAY0, 600).is_ok());
+        }
+        std::fs::remove_file(&file).unwrap();
         let budget = DailyBudget::new(2.0, Some(file), DAY0);
-        assert_eq!(budget.snapshot(DAY0).used_secs, 0);
+        assert!(budget.refusal(DAY0).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reservation_needs_enough_time_and_is_saved_before_the_start() {
+        let (dir, file) = temp_state("reserve");
+        let budget = DailyBudget::new(1.0, Some(file.clone()), DAY0);
+        budget.begin_run(DAY0);
+        budget.end_run(DAY0 + 3_000);
+        assert!(budget.reserve(DAY0 + 3_000, 601).is_err());
+        budget.reserve(DAY0 + 3_000, 600).unwrap();
+
+        let restarted = DailyBudget::new(1.0, Some(file), DAY0 + 3_300);
+        restarted.reconcile_startup(true);
+        assert_eq!(restarted.snapshot(DAY0 + 3_300).used_secs, 3_300);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let unsaved = DailyBudget::new(1.0, Some(dir.join("usage.json")), DAY0);
+        assert!(unsaved.reserve(DAY0, 0).is_err());
+        assert_eq!(unsaved.snapshot(DAY0 + 600).used_secs, 0);
     }
 
     fn temp_state(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {

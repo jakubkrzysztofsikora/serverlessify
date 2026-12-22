@@ -1,6 +1,8 @@
 mod budget;
 mod cloud;
+mod durable;
 mod proxy;
+mod window;
 mod wrapper;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -12,6 +14,7 @@ use tracing_subscriber::EnvFilter;
 use crate::cloud::azure::{AzureConfig, AzureCredential, AzureDeployment, AzureProvider};
 use crate::cloud::scaleway::{ScalewayConfig, ScalewayProvider};
 use crate::cloud::CloudProvider;
+use crate::window::Window;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -31,7 +34,45 @@ enum ProviderKind {
 }
 
 #[derive(Subcommand, Debug)]
+enum WindowCommand {
+    /// Permit one VM start until a cutoff; the previous window must be finished
+    Open {
+        #[arg(long)]
+        file: PathBuf,
+        /// New name for this window
+        #[arg(long)]
+        window: String,
+        /// Resource ID of the VM this window creates
+        #[arg(long)]
+        vm: String,
+        /// Deployment name that creates the VM
+        #[arg(long)]
+        operation: String,
+        /// Unix seconds when requests end and the VM stops, at most 24 hours ahead
+        #[arg(long)]
+        cutoff: u64,
+    },
+    /// Refuse every later start and stop the VM after its current requests
+    Revoke {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        window: String,
+    },
+    /// Print the window record
+    Show {
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum Commands {
+    /// Manage the activation window of a one-time Azure VM
+    Window {
+        #[command(subcommand)]
+        command: WindowCommand,
+    },
     /// Wrap a service/API/LLM on a VM, auto-detect cloud metadata, and supervise the process
     Wrap {
         /// Local port your wrapped service listens on
@@ -173,6 +214,9 @@ enum Commands {
         /// JSON request body of that deployment
         #[arg(long, env = "SERVERLESSIFY_AZURE_DEPLOYMENT_FILE")]
         azure_deployment_file: Option<PathBuf>,
+        /// Record of the activation window that permits that deployment; see `window open`
+        #[arg(long, env = "SERVERLESSIFY_WINDOW_FILE")]
+        window_file: Option<PathBuf>,
 
         // --- Scaleway Settings ---
         #[arg(long, env = "SCW_SECRET_KEY", hide_env_values = true)]
@@ -195,6 +239,8 @@ struct AzureArgs {
     managed_identity: bool,
     deployment_name: Option<String>,
     deployment_file: Option<PathBuf>,
+    window_file: Option<PathBuf>,
+    start_secs: u64,
 }
 
 fn azure_config(args: AzureArgs, strict: bool) -> Result<AzureConfig, String> {
@@ -216,9 +262,12 @@ fn azure_config(args: AzureArgs, strict: bool) -> Result<AzureConfig, String> {
             client_secret: need(args.client_secret, "AZURE_CLIENT_SECRET")?,
         }
     };
-    let deployment = match (args.deployment_name, args.deployment_file) {
-        (None, None) => None,
-        (Some(name), Some(file)) => {
+    let subscription_id = need(args.subscription_id, "AZURE_SUBSCRIPTION_ID")?;
+    let resource_group = need(args.resource_group, "AZURE_RESOURCE_GROUP")?;
+    let vm_name = need(args.vm_name, "AZURE_VM_NAME")?;
+    let deployment = match (args.deployment_name, args.deployment_file, args.window_file) {
+        (None, None, None) => None,
+        (Some(name), Some(file), Some(path)) => {
             let text = std::fs::read_to_string(&file)
                 .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
             let request: serde_json::Value = serde_json::from_str(&text)
@@ -233,20 +282,37 @@ fn azure_config(args: AzureArgs, strict: bool) -> Result<AzureConfig, String> {
             {
                 return Err("the deployment name is not valid".into());
             }
-            Some(AzureDeployment { name, request })
+            let window = Arc::new(Window {
+                path,
+                vm: format!(
+                    "/subscriptions/{subscription_id}/resourceGroups/{resource_group}\
+                     /providers/Microsoft.Compute/virtualMachines/{vm_name}"
+                ),
+                operation_id: name.clone(),
+                start_secs: args.start_secs,
+            });
+            Some(AzureDeployment {
+                name,
+                request,
+                window,
+            })
         }
-        _ => return Err("the deployment name and file must be given together".into()),
+        _ => {
+            return Err("the deployment name, its file and --window-file go together".into());
+        }
     };
-    if strict && !(args.managed_identity && deployment.is_some()) {
+    if strict != deployment.is_some() || strict && !args.managed_identity {
         return Err(
-            "--strict-upstream on Azure requires a managed identity and a named deployment".into(),
+            "--strict-upstream on Azure requires a managed identity and a named deployment, \
+             and a named deployment requires --strict-upstream"
+                .into(),
         );
     }
     Ok(AzureConfig {
         credential,
-        subscription_id: need(args.subscription_id, "AZURE_SUBSCRIPTION_ID")?,
-        resource_group: need(args.resource_group, "AZURE_RESOURCE_GROUP")?,
-        vm_name: need(args.vm_name, "AZURE_VM_NAME")?,
+        subscription_id,
+        resource_group,
+        vm_name,
         deployment,
     })
 }
@@ -262,6 +328,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Window { command } => {
+            let record = match command {
+                WindowCommand::Open {
+                    file,
+                    window,
+                    vm,
+                    operation,
+                    cutoff,
+                } => window::open(&file, &window, &vm, &operation, cutoff),
+                WindowCommand::Revoke { file, window } => window::revoke(&file, &window),
+                WindowCommand::Show { file } => window::load(&file),
+            }?;
+            println!("{}", serde_json::to_string_pretty(&record)?);
+        }
         Commands::Wrap {
             port,
             proxy_register_url,
@@ -308,10 +388,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             azure_managed_identity,
             azure_deployment_name,
             azure_deployment_file,
+            window_file,
             scw_secret_key,
             scw_zone,
             scw_server_id,
         } => {
+            let mut window = None;
             let cloud_provider: Arc<dyn CloudProvider> = match provider {
                 ProviderKind::Azure => {
                     let args = AzureArgs {
@@ -324,8 +406,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         managed_identity: azure_managed_identity,
                         deployment_name: azure_deployment_name,
                         deployment_file: azure_deployment_file,
+                        window_file,
+                        start_secs: cold_start_timeout_secs,
                     };
-                    Arc::new(AzureProvider::new(azure_config(args, strict_upstream)?))
+                    let config = azure_config(args, strict_upstream)?;
+                    window = config.deployment.as_ref().map(|d| Arc::clone(&d.window));
+                    Arc::new(AzureProvider::new(config))
                 }
                 ProviderKind::Scaleway => {
                     let cfg = ScalewayConfig {
@@ -358,6 +444,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fallback_keepalive_secs,
                 fallback_keepalive_idle_secs,
                 provider: cloud_provider,
+                window,
             })
             .await?;
         }
@@ -410,10 +497,21 @@ mod tests {
         let deployment = |mut args: AzureArgs| {
             args.deployment_name = Some("dep-a".to_owned());
             args.deployment_file = Some(file.clone());
+            args.window_file = Some("window.json".into());
             args
         };
         let strict_accepts = |args| azure_config(args, true).is_ok();
-        assert!(strict_accepts(deployment(azure_args(true, None))));
+        let accepted = azure_config(deployment(azure_args(true, None)), true);
+        let window = accepted.ok().unwrap().deployment.unwrap().window;
+        assert_eq!(window.operation_id, "dep-a");
+        assert_eq!(
+            window.vm,
+            "/subscriptions/sub/resourceGroups/group/providers/Microsoft.Compute/virtualMachines/vm"
+        );
+        assert!(azure_config(deployment(azure_args(true, None)), false).is_err());
+        let mut unrecorded = deployment(azure_args(true, None));
+        unrecorded.window_file = None;
+        assert!(!strict_accepts(unrecorded));
         assert!(!strict_accepts(azure_args(true, None)));
         assert!(!strict_accepts(deployment(azure_args(false, Some("s")))));
 
