@@ -33,7 +33,10 @@ use progress::{ColdStartPhase, ColdStartProgress, LifecycleLabel, StatusTracker}
 
 pub struct ProxyConfig {
     pub listen: SocketAddr,
+    /// Certificate and key files; without them the proxy speaks plain HTTP
+    pub tls: Option<(PathBuf, PathBuf)>,
     pub target_url: String,
+    pub upstream_ca: Option<PathBuf>,
     pub health_path: String,
     pub idle_timeout_secs: u64,
     pub cold_start_timeout_secs: u64,
@@ -595,8 +598,28 @@ fn validate_strict_upstream(cfg: &ProxyConfig) -> Result<(), &'static str> {
 }
 
 /// Strict mode sends a credential on every call, so it never leaves for a redirect or a proxy.
-fn upstream_client(strict: bool, health: bool) -> reqwest::Result<reqwest::Client> {
+/// `ca` replaces the public certificate authorities and rules out plain HTTP.
+pub(crate) fn upstream_client(
+    strict: bool,
+    health: bool,
+    ca: Option<&std::path::Path>,
+) -> Result<reqwest::Client, Box<dyn std::error::Error>> {
     let mut builder = reqwest::Client::builder();
+    if let Some(ca) = ca {
+        let trusted = std::fs::read(ca)
+            .map_err(|error| error.to_string())
+            .and_then(|pem| {
+                reqwest::Certificate::from_pem_bundle(&pem).map_err(|error| error.to_string())
+            })
+            .map_err(|error| format!("cannot use the CA file {}: {error}", ca.display()))?;
+        if trusted.is_empty() {
+            return Err(format!("the CA file {} holds no certificate", ca.display()).into());
+        }
+        builder = builder.tls_built_in_root_certs(false).https_only(true);
+        for certificate in trusted {
+            builder = builder.add_root_certificate(certificate);
+        }
+    }
     builder = if health {
         builder
             .connect_timeout(Duration::from_secs(2))
@@ -610,7 +633,7 @@ fn upstream_client(strict: bool, health: bool) -> reqwest::Result<reqwest::Clien
     if strict || !health {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }
-    builder.build()
+    Ok(builder.build()?)
 }
 
 pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -639,6 +662,15 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
     if let Err(message) = validate_strict_upstream(&cfg) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into());
     }
+    let upstream_ca = cfg.upstream_ca.as_deref();
+    if upstream_ca.is_some() && !cfg.target_url.starts_with("https://") {
+        return Err("--upstream-ca-file requires an https:// target URL".into());
+    }
+    let tls = cfg
+        .tls
+        .as_ref()
+        .map(|(cert, key)| crate::tls::acceptor(cert, key))
+        .transpose()?;
 
     let initial_status = cfg.provider.get_status().await;
     let initial_vm_state = initial_status
@@ -742,8 +774,8 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         cold_start_timeout: Duration::from_secs(cfg.cold_start_timeout_secs),
         admin_token: cfg.admin_token,
         proxy_token: cfg.proxy_token.filter(|token| !token.is_empty()),
-        http_client: upstream_client(cfg.strict_upstream, false)?,
-        health_client: upstream_client(cfg.strict_upstream, true)?,
+        http_client: upstream_client(cfg.strict_upstream, false, upstream_ca)?,
+        health_client: upstream_client(cfg.strict_upstream, true, upstream_ca)?,
         in_flight: AtomicUsize::new(0),
         idle_stop_blockers: AtomicUsize::new(0),
         last_activity_epoch: AtomicU64::new(AppState::now_epoch()),
@@ -772,8 +804,11 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
-    info!(addr = %cfg.listen, "Proxy listening for incoming traffic");
-    axum::serve(listener, app).await?;
+    info!(addr = %cfg.listen, tls = tls.is_some(), "Proxy listening for incoming traffic");
+    match tls {
+        Some(tls) => crate::tls::serve(listener, tls, app).await,
+        None => axum::serve(listener, app).await?,
+    }
 
     Ok(())
 }

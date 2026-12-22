@@ -952,8 +952,8 @@ async fn start_strict_upstream(status: usize) -> (String, Arc<StrictUpstream>) {
 fn strict_state(provider: Arc<TestProvider>, target_url: &str) -> Arc<AppState> {
     let mut state = completions_only_state(provider, target_url);
     let inner = Arc::get_mut(&mut state).unwrap();
-    inner.http_client = upstream_client(true, false).unwrap();
-    inner.health_client = upstream_client(true, true).unwrap();
+    inner.http_client = upstream_client(true, false, None).unwrap();
+    inner.health_client = upstream_client(true, true, None).unwrap();
     inner.ux.strict = true;
     inner.ux.wake_on_model_metadata = true;
     inner.ux.poll_interval = Duration::from_millis(10);
@@ -2059,8 +2059,33 @@ async fn stopped_allocated_vm_starts_before_forwarding() {
     upstream_task.abort();
 }
 
+#[tokio::test]
+async fn unusable_tls_settings_stop_the_proxy_before_it_asks_the_provider() {
+    let missing = std::path::PathBuf::from("/nonexistent/tls.pem");
+    for (change, expected) in [
+        (
+            (|cfg: &mut ProxyConfig, file| cfg.upstream_ca = Some(file))
+                as fn(&mut ProxyConfig, std::path::PathBuf),
+            "requires an https:// target",
+        ),
+        (
+            |cfg, file| cfg.tls = Some((file.clone(), file)),
+            "/nonexistent/tls.pem",
+        ),
+    ] {
+        let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+        let mut cfg = test_proxy_config(provider, "127.0.0.1:0".parse().unwrap());
+        cfg.target_url = "http://127.0.0.1:9".to_owned();
+        change(&mut cfg, missing.clone());
+        let error = run_proxy(cfg).await.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
 fn test_proxy_config(provider: Arc<TestProvider>, listen: std::net::SocketAddr) -> ProxyConfig {
     ProxyConfig {
+        tls: None,
+        upstream_ca: None,
         listen,
         target_url: "http://127.0.0.1:8000".to_owned(),
         health_path: "/health".to_owned(),

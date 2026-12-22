@@ -2,6 +2,7 @@ mod budget;
 mod cloud;
 mod durable;
 mod proxy;
+mod tls;
 mod window;
 mod wrapper;
 
@@ -101,6 +102,18 @@ enum Commands {
         /// Address to bind the proxy server
         #[arg(long, default_value = "127.0.0.1:8080", env = "SERVERLESSIFY_LISTEN")]
         listen: SocketAddr,
+
+        /// PEM certificate chain; serves HTTPS instead of HTTP
+        #[arg(long, requires = "tls_key_file", env = "SERVERLESSIFY_TLS_CERT_FILE")]
+        tls_cert_file: Option<PathBuf>,
+
+        /// PEM private key of that certificate; may be the same file
+        #[arg(long, requires = "tls_cert_file", env = "SERVERLESSIFY_TLS_KEY_FILE")]
+        tls_key_file: Option<PathBuf>,
+
+        /// PEM certificates that alone are trusted for the upstream, which must then use HTTPS
+        #[arg(long, env = "SERVERLESSIFY_UPSTREAM_CA_FILE")]
+        upstream_ca_file: Option<PathBuf>,
 
         /// Target VM cloud provider
         #[arg(long, value_enum, env = "SERVERLESSIFY_PROVIDER")]
@@ -372,6 +385,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Proxy {
             listen,
+            tls_cert_file,
+            tls_key_file,
+            upstream_ca_file,
             provider,
             target_url,
             health_path,
@@ -439,6 +455,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             proxy::run_proxy(proxy::ProxyConfig {
                 listen,
+                tls: tls_cert_file.zip(tls_key_file),
+                upstream_ca: upstream_ca_file,
                 target_url,
                 health_path,
                 idle_timeout_secs,

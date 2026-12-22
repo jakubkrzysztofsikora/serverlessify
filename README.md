@@ -40,7 +40,10 @@ curl -H "x-serverlessify-proxy-token: $SERVERLESSIFY_PROXY_TOKEN" \
   http://proxy.private:8080/v1/models
 ```
 
-The example uses plain HTTP. Keep both network hops private or protect them with a trusted encrypted tunnel; HTTP exposes prompts and authorization headers.
+The example uses plain HTTP, which exposes prompts and authorization headers. Keep both network hops private, or encrypt them:
+
+- `--tls-cert-file` and `--tls-key-file` (`SERVERLESSIFY_TLS_CERT_FILE`, `SERVERLESSIFY_TLS_KEY_FILE`) serve HTTPS with TLS 1.2 or 1.3. Both options may name one PEM file. Restart the proxy after you replace the certificate.
+- `--upstream-ca-file` (`SERVERLESSIFY_UPSTREAM_CA_FILE`) trusts only the certificates in that PEM file for the VM, not the public authorities. The target URL must use `https://` and match a name in the VM's certificate. A self-signed certificate works.
 
 ## Behavior
 
