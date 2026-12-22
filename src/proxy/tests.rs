@@ -1428,6 +1428,23 @@ async fn a_start_that_is_not_ready_by_the_cutoff_ends_with_a_stopped_vm() {
 }
 
 #[tokio::test]
+async fn a_stopped_vm_is_read_again_until_its_receipt_is_saved() {
+    let provider = Arc::new(TestProvider::new(VmState::Stopped, false, false));
+    let (path, state) = window_state(&provider, "http://127.0.0.1:9", 600);
+    edit(&path, |record| record.start = Start::Accepted);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(provider.status_calls.load(Ordering::SeqCst) > 1);
+    assert_eq!(state.lifecycle_label().await.as_str(), "stopped");
+
+    edit(&path, |record| record.stopped_at = Some(1));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let settled = provider.status_calls.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(provider.status_calls.load(Ordering::SeqCst), settled);
+}
+
+#[tokio::test]
 async fn a_proxy_restarted_after_the_cutoff_stops_the_vm_and_serves_nothing() {
     let (target_url, upstream) = start_strict_upstream(200).await;
     let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1438,13 +1455,21 @@ async fn a_proxy_restarted_after_the_cutoff_stops_the_vm_and_serves_nothing() {
     edit(&path, |record| {
         (record.start, record.cutoff) = (Start::Accepted, window::now_epoch() - 1);
     });
-    let mut config = test_proxy_config(Arc::clone(&provider), listen);
-    config.target_url = target_url;
-    config.strict_upstream = true;
-    config.wake_on_completions_only = true;
-    config.upstream_bearer = Some("runtime-token".to_owned());
-    config.proxy_token = Some("proxy-token".to_owned());
-    config.window = Some(window);
+    let config = |daily_state_file| {
+        let mut config = test_proxy_config(Arc::clone(&provider), listen);
+        config.target_url.clone_from(&target_url);
+        config.strict_upstream = true;
+        config.wake_on_completions_only = true;
+        config.upstream_bearer = Some("runtime-token".to_owned());
+        config.proxy_token = Some("proxy-token".to_owned());
+        config.window = Some(Arc::clone(&window));
+        config.daily_state_file = daily_state_file;
+        config
+    };
+    let error = run_proxy(config(None)).await.unwrap_err();
+    assert!(error.to_string().contains("--daily-state-file"), "{error}");
+    assert_eq!(provider.status_calls.load(Ordering::SeqCst), 0);
+    let config = config(Some(path.with_extension("usage")));
     let proxy = tokio::spawn(async move { run_proxy(config).await.map_err(|e| e.to_string()) });
     tokio::time::timeout(Duration::from_secs(3), provider.stop_started.notified())
         .await

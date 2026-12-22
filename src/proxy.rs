@@ -332,11 +332,13 @@ impl AppState {
         }
     }
 
+    fn unfinished_start(&self) -> Option<Start> {
+        let record = self.window.as_ref()?.record().ok()?;
+        record.stopped_at.is_none().then_some(record.start)
+    }
+
     fn start_is_unresolved(&self) -> bool {
-        self.window
-            .as_ref()
-            .and_then(|window| window.record().ok())
-            .is_some_and(|record| record.start == Start::Pending)
+        self.unfinished_start() == Some(Start::Pending)
     }
 
     /// Admit work under the lifecycle lock. Only the transition from Stopped owns a boot task.
@@ -584,6 +586,9 @@ fn validate_strict_upstream(cfg: &ProxyConfig) -> Result<(), &'static str> {
         Err("--strict-upstream requires --wake-on-completions-only")
     } else if given(&cfg.fallback_url) || given(&cfg.admin_token) {
         Err("--strict-upstream allows neither fallbacks nor target registration")
+    } else if cfg.window.is_some() && cfg.daily_limit_hours > 0.0 && cfg.daily_state_file.is_none()
+    {
+        Err("--window-file requires --daily-state-file unless --daily-limit-hours is 0")
     } else {
         Ok(())
     }
@@ -815,7 +820,12 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                     }
                     LifecycleState::Stopped => {
                         state.budget.end_run(now);
-                        IdleAction::None
+                        // Reading the status again writes a stop receipt that could not be saved.
+                        if state.unfinished_start() == Some(Start::Accepted) {
+                            IdleAction::Reconcile
+                        } else {
+                            IdleAction::None
+                        }
                     }
                     LifecycleState::Spent => {
                         state.budget.end_run(now);
