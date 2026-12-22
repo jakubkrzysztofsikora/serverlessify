@@ -75,6 +75,10 @@ impl CloudProvider for TestProvider {
         "test"
     }
 
+    fn can_restart(&self) -> bool {
+        !self.activation_used
+    }
+
     async fn get_status(&self) -> Result<VmState, CloudError> {
         let call = self.status_calls.fetch_add(1, Ordering::SeqCst) + 1;
         if call >= self.status_delay_from_call.load(Ordering::SeqCst) {
@@ -1096,6 +1100,78 @@ async fn a_refused_runtime_credential_is_final_for_callers_until_it_works_and_th
 }
 
 #[tokio::test]
+async fn a_used_vm_that_is_off_but_still_billed_is_released_before_the_final_error() {
+    let (target_url, _) = start_strict_upstream(503).await;
+    for (woken, restartable) in [(true, false), (false, false), (true, true)] {
+        let mut provider = TestProvider::new(VmState::StoppedAllocated, false, false);
+        provider.activation_used = !restartable;
+        let provider = Arc::new(provider);
+        let state = strict_state(Arc::clone(&provider), &target_url);
+        if woken {
+            strict_call(&state, "POST", "/v1/completions").await;
+        } else {
+            *state.lifecycle.lock().await = LifecycleState::Uncertain;
+        }
+        if restartable {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(provider.start_calls.load(Ordering::SeqCst), 1);
+            continue;
+        }
+        until(&state, "uncertain").await;
+        spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+        until(&state, "stopped").await;
+        assert_eq!(provider.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
+        strict_call(&state, "POST", "/v1/completions").await;
+        until(&state, "activation_used").await;
+    }
+}
+
+#[tokio::test]
+async fn a_vm_that_appears_after_its_activation_was_used_is_noticed() {
+    let (target_url, _) = start_strict_upstream(200).await;
+    let mut provider = TestProvider::new(VmState::Stopped, false, false);
+    provider.activation_used = true;
+    let provider = Arc::new(provider);
+    let state = strict_state(Arc::clone(&provider), &target_url);
+    *state.lifecycle.lock().await = LifecycleState::Spent;
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_millis(10));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(state.lifecycle_label().await.as_str(), "activation_used");
+    *provider.state.lock().await = VmState::Running;
+    until(&state, "running").await;
+}
+
+#[tokio::test]
+async fn callers_waiting_for_a_slow_model_keep_the_vm_but_a_stop_that_fails_is_checked_again() {
+    let (target_url, upstream) = start_strict_upstream(503).await;
+    let provider = Arc::new(TestProvider::new(VmState::Running, false, false));
+    *provider.stop_state_after_accept.lock().await = VmState::Running;
+    let mut state = strict_state(Arc::clone(&provider), &target_url);
+    let inner = Arc::get_mut(&mut state).unwrap();
+    inner.cold_start_timeout = Duration::from_millis(50);
+    let aged = AppState::now_epoch() - 600;
+    let age = |state: &Arc<AppState>| state.last_activity_epoch.store(aged, Ordering::Relaxed);
+    *state.lifecycle.lock().await = LifecycleState::Unready { refused: false };
+    for (path, waiting) in [("/model-metadata", true), ("/v1/models", false)] {
+        age(&state);
+        strict_call(&state, "GET", path).await;
+        let refreshed = state.last_activity_epoch.load(Ordering::Relaxed) > aged;
+        assert_eq!(refreshed, waiting, "{path}");
+    }
+    *state.lifecycle.lock().await = LifecycleState::Uncertain;
+    let waiting = (StatusCode::SERVICE_UNAVAILABLE, true);
+    assert_eq!(strict_call(&state, "GET", "/model-metadata").await, waiting);
+
+    *state.lifecycle.lock().await = LifecycleState::Running;
+    age(&state);
+    spawn_idle_watcher(Arc::clone(&state), Duration::from_secs(60));
+    until(&state, "stopping").await;
+    until(&state, "unready").await;
+    assert!(upstream.seen.lock().await.is_empty());
+}
+
+#[tokio::test]
 async fn a_used_activation_is_a_final_error_and_is_submitted_no_more() {
     let (target_url, _) = start_strict_upstream(200).await;
     let mut provider = TestProvider::new(VmState::Stopped, false, false);
@@ -1153,7 +1229,7 @@ async fn strict_mode_refuses_unsafe_settings_before_provider_lookup() {
 
 #[tokio::test]
 async fn a_restarted_strict_proxy_does_not_serve_a_running_vm_before_it_is_ready() {
-    let (target_url, upstream) = start_strict_upstream(503).await;
+    let (target_url, upstream) = start_strict_upstream(302).await;
     let free = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let listen = free.local_addr().unwrap();
     drop(free);
@@ -1166,17 +1242,19 @@ async fn a_restarted_strict_proxy_does_not_serve_a_running_vm_before_it_is_ready
     config.proxy_token = Some("proxy-token".to_owned());
     let proxy = tokio::spawn(async move { run_proxy(config).await.map_err(|e| e.to_string()) });
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let response = loop {
+    let mut answers = 0;
+    while answers < 20 {
         let request = client
             .post(format!("http://{listen}/v1/completions"))
             .header("x-serverlessify-proxy-token", "proxy-token");
-        match request.send().await {
-            Ok(response) => break response,
-            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        if let Ok(response) = request.send().await {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+            answers += 1;
         }
-    };
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(upstream.strays.load(Ordering::SeqCst), 0);
     assert!(upstream.seen.lock().await.is_empty());
     assert_eq!(provider.start_calls.load(Ordering::SeqCst), 0);
     proxy.abort();

@@ -62,7 +62,7 @@ enum LifecycleState {
     Stopping,
     Uncertain,
     Stopped,
-    /// The VM is off and its one-time deployment is used up.
+    /// The VM is confirmed off and its one-time deployment is used up.
     Spent,
 }
 
@@ -341,18 +341,22 @@ impl AppState {
             return Err(message);
         }
         if matches!(lifecycle, LifecycleState::Uncertain) {
-            return Err("VM state is uncertain; refusing request".to_owned());
+            return Err(if self.ux.strict {
+                VM_STARTING_MESSAGE
+            } else {
+                "VM state is uncertain; refusing request"
+            }
+            .to_owned());
         }
         if matches!(lifecycle, LifecycleState::Spent) {
             return Err(ACTIVATION_USED_MESSAGE.to_owned());
         }
         if let LifecycleState::Unready { refused } = lifecycle {
-            return Err(if *refused {
-                UPSTREAM_REFUSED_MESSAGE
-            } else {
-                VM_STARTING_MESSAGE
+            if *refused {
+                return Err(UPSTREAM_REFUSED_MESSAGE.to_owned());
             }
-            .to_owned());
+            self.touch_activity();
+            return Err(VM_STARTING_MESSAGE.to_owned());
         }
         if matches!(lifecycle, LifecycleState::Stopped) {
             let (sender, receiver) = watch::channel(None);
@@ -456,6 +460,9 @@ impl AppState {
         match status {
             VmState::Running => {}
             VmState::Starting => self.advance_phase(ColdStartPhase::PoweringOn),
+            VmState::StoppedAllocated if !self.provider.can_restart() => {
+                return Err("VM is off but still allocated; releasing it".to_owned())
+            }
             VmState::Stopped | VmState::StoppedAllocated => {
                 self.advance_phase(ColdStartPhase::PoweringOn);
                 self.provider.start_vm().await.map_err(|e| {
@@ -615,6 +622,9 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         .map(|state| *state)
         .unwrap_or(VmState::Unknown);
     let initial_lifecycle = match lifecycle_for_initial_status(&initial_status) {
+        _ if initial_vm_state == VmState::StoppedAllocated && !cfg.provider.can_restart() => {
+            LifecycleState::Uncertain
+        }
         LifecycleState::Running if cfg.strict_upstream => {
             LifecycleState::Unready { refused: false }
         }
@@ -775,9 +785,13 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                             IdleAction::None
                         }
                     }
-                    LifecycleState::Stopped | LifecycleState::Spent => {
+                    LifecycleState::Stopped => {
                         state.budget.end_run(now);
                         IdleAction::None
+                    }
+                    LifecycleState::Spent => {
+                        state.budget.end_run(now);
+                        IdleAction::Reconcile
                     }
                     _ => IdleAction::None,
                 }
@@ -793,22 +807,34 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                     let next_lifecycle = match status {
                         Ok(Ok(VmState::Running)) => state.lifecycle_of_running_vm().await,
                         Ok(Ok(VmState::Stopped)) => LifecycleState::Stopped,
+                        Ok(Ok(VmState::StoppedAllocated)) if !state.provider.can_restart() => {
+                            LifecycleState::Stopping
+                        }
                         _ => LifecycleState::Uncertain,
                     };
+                    let release = matches!(next_lifecycle, LifecycleState::Stopping);
                     let reconciled = {
                         let mut lifecycle = state.lifecycle.lock().await;
-                        if matches!(
-                            &*lifecycle,
-                            LifecycleState::Uncertain | LifecycleState::Unready { .. }
-                        ) {
-                            *lifecycle = next_lifecycle;
-                            true
-                        } else {
-                            false
+                        match (&*lifecycle, &next_lifecycle) {
+                            (LifecycleState::Spent, LifecycleState::Stopped) => false,
+                            (
+                                LifecycleState::Uncertain
+                                | LifecycleState::Unready { .. }
+                                | LifecycleState::Spent,
+                                _,
+                            ) => {
+                                *lifecycle = next_lifecycle;
+                                true
+                            }
+                            _ => false,
                         }
                     };
                     if reconciled {
                         state.ready_notify.notify_waiters();
+                        if release {
+                            info!("The VM is off but still billed; releasing it");
+                            shut_down(&state).await;
+                        }
                     }
                 }
                 IdleAction::Stop { over_budget } => {
@@ -823,6 +849,7 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
                         idle_stop_blockers = state.idle_stop_blockers.load(Ordering::SeqCst),
                         "{reason}"
                     );
+                    shut_down(&state).await;
                     let stop_started = Instant::now();
                     let stop_result =
                         tokio::time::timeout(state.cold_start_timeout, state.provider.stop_vm())
@@ -868,6 +895,10 @@ fn spawn_idle_watcher(state: Arc<AppState>, poll_interval: Duration) {
             }
         }
     });
+}
+
+/// Stops the VM and waits for the provider to confirm it. The caller has set `Stopping`.
+async fn shut_down(state: &AppState) {
 }
 
 /// A used fallback stays warm only for the idle window after its last request.

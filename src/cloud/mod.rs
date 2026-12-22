@@ -52,6 +52,10 @@ pub trait CloudProvider: Send + Sync {
     async fn get_status(&self) -> Result<VmState, CloudError>;
     async fn get_public_ip(&self) -> Result<Option<IpAddr>, CloudError>;
     async fn start_vm(&self) -> Result<(), CloudError>;
+    /// False when `start_vm` creates a VM once and cannot power it on again
+    fn can_restart(&self) -> bool {
+        true
+    }
     /// Stops/deallocates the VM to halt compute billing
     async fn stop_vm(&self) -> Result<(), CloudError>;
 }

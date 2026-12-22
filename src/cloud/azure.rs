@@ -146,9 +146,48 @@ impl AzureProvider {
         ))
     }
 
+    /// Azure ignores a deallocation while the VM is being created and keeps billing it,
+    /// so a VM in creation counts as starting even when its power state says running.
+    async fn one_time_status(
+        &self,
+        deployment: &AzureDeployment,
+        token: &str,
+    ) -> Result<VmState, CloudError> {
+        let url = format!(
+            "{}?$expand=instanceView&api-version={}",
+            self.vm_base_url(),
+            AZURE_API_VERSION
+        );
+        let response = self.client.get(&url).bearer_auth(token).send().await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            let state = self.deployment_state(deployment, token).await?;
+            return Ok(match state.as_deref() {
+                None if self.submitted.load(Ordering::SeqCst) => VmState::Unknown,
+                None | Some("Succeeded" | "Failed" | "Canceled") => VmState::Stopped,
+                Some(_) => VmState::Starting,
+            });
+        }
+        let vm: Value = accepted(response).await?.json().await?;
+        let provisioning = vm.pointer("/properties/provisioningState");
+        if provisioning
+            .and_then(Value::as_str)
+            .is_some_and(|state| state.eq_ignore_ascii_case("Creating"))
+        {
+            return Ok(VmState::Starting);
+        }
+        let statuses = vm.pointer("/properties/instanceView/statuses");
+        Ok(map_power_state(
+            statuses
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|status| status["code"].as_str())
+                .find(|code| code.starts_with("PowerState/")),
+        ))
+    }
+
     async fn submit(&self, deployment: &AzureDeployment, token: &str) -> Result<(), CloudError> {
-        if self.submitted.load(Ordering::SeqCst)
-            || self.deployment_state(deployment, token).await?.is_some()
+        if self.deployment_state(deployment, token).await?.is_some()
             || self.submitted.swap(true, Ordering::SeqCst)
         {
             return Err(CloudError::ActivationUsed);
@@ -161,8 +200,12 @@ impl AzureProvider {
             .json(&deployment.request)
             .send()
             .await?;
-        accepted(response).await?;
-        Ok(())
+        let result = accepted(response).await;
+        if let Err(CloudError::Api { status, .. }) = &result {
+            let rejected = (400..500).contains(status) && !matches!(status, 408 | 409);
+            self.submitted.store(!rejected, Ordering::SeqCst);
+        }
+        result.map(|_| ())
     }
 
     fn network_resource_url(&self, resource_id: &str, resource_type: &str) -> Option<reqwest::Url> {
@@ -275,23 +318,6 @@ async fn accepted(response: reqwest::Response) -> Result<reqwest::Response, Clou
     Err(CloudError::Api { status, body })
 }
 
-/// Azure ignores a deallocation while the VM is being created and keeps billing it,
-/// so a VM in creation counts as starting even when its power state says running.
-fn map_statuses(codes: &[String]) -> VmState {
-    if codes
-        .iter()
-        .any(|code| code.eq_ignore_ascii_case("ProvisioningState/creating"))
-    {
-        return VmState::Starting;
-    }
-    map_power_state(
-        codes
-            .iter()
-            .map(String::as_str)
-            .find(|code| code.starts_with("PowerState/")),
-    )
-}
-
 fn map_power_state(power_code: Option<&str>) -> VmState {
     match power_code {
         Some("PowerState/running") => VmState::Running,
@@ -309,8 +335,15 @@ impl CloudProvider for AzureProvider {
         "azure"
     }
 
+    fn can_restart(&self) -> bool {
+        self.config.deployment.is_none()
+    }
+
     async fn get_status(&self) -> Result<VmState, CloudError> {
         let token = self.get_access_token().await?;
+        if let Some(deployment) = &self.config.deployment {
+            return self.one_time_status(deployment, &token).await;
+        }
         let url = format!(
             "{}/instanceView?api-version={}",
             self.vm_base_url(),
@@ -318,27 +351,15 @@ impl CloudProvider for AzureProvider {
         );
 
         let resp = self.client.get(&url).bearer_auth(&token).send().await?;
-
-        if let (reqwest::StatusCode::NOT_FOUND, Some(deployment)) =
-            (resp.status(), &self.config.deployment)
-        {
-            return Ok(
-                match self.deployment_state(deployment, &token).await?.as_deref() {
-                    None if !self.submitted.load(Ordering::SeqCst) => VmState::Stopped,
-                    Some("Accepted" | "Running") => VmState::Starting,
-                    _ => VmState::Unknown,
-                },
-            );
-        }
-
         let view: InstanceViewResponse = accepted(resp).await?.json().await?;
-        let codes: Vec<String> = view
+        let power_code = view
             .statuses
             .unwrap_or_default()
             .into_iter()
             .filter_map(|s| s.code)
-            .collect();
-        Ok(map_statuses(&codes))
+            .find(|c| c.starts_with("PowerState/"));
+
+        Ok(map_power_state(power_code.as_deref()))
     }
 
     async fn get_public_ip(&self) -> Result<Option<IpAddr>, CloudError> {
@@ -485,6 +506,245 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::{Arc, Mutex};
+
+    const VM: &str =
+        "/subscriptions/sub/resourceGroups/group/providers/Microsoft.Compute/virtualMachines/vm-a";
+    const DEPLOYMENT: &str =
+        "/subscriptions/sub/resourceGroups/group/providers/Microsoft.Resources/deployments/dep-a";
+
+    #[derive(Default)]
+    struct Cloud {
+        calls: Vec<String>,
+        body: Value,
+        identity_down: bool,
+        put_reply: Option<u16>,
+        deployment: Option<&'static str>,
+        vm: Option<[&'static str; 2]>,
+    }
+
+    type Shared = Arc<Mutex<Cloud>>;
+
+    async fn answer(State(cloud): State<Shared>, request: Request<Body>) -> Response {
+        let (parts, body) = request.into_parts();
+        let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+        let mut cloud = cloud.lock().unwrap();
+        let path = parts.uri.path().to_owned();
+        cloud.calls.push(format!("{} {path}", parts.method));
+        if path == "/metadata/identity/oauth2/token" {
+            assert_eq!(parts.headers["metadata"], "true");
+            assert!(parts.uri.query().unwrap().contains("client_id=identity-a"));
+            return if cloud.identity_down {
+                (StatusCode::BAD_REQUEST, "identity not found").into_response()
+            } else {
+                Json(json!({"access_token": "arm-token", "expires_in": "3599"})).into_response()
+            };
+        }
+        assert_eq!(parts.headers["authorization"], "Bearer arm-token");
+        match (parts.method.as_str(), path.as_str()) {
+            ("PUT", DEPLOYMENT) => {
+                cloud.body = serde_json::from_slice(&body).unwrap();
+                if let Some(status) = cloud.put_reply {
+                    return StatusCode::from_u16(status).unwrap().into_response();
+                }
+                cloud.deployment = Some("Accepted");
+                StatusCode::CREATED.into_response()
+            }
+            ("GET", DEPLOYMENT) => match cloud.deployment {
+                Some(state) => {
+                    Json(json!({"properties": {"provisioningState": state}})).into_response()
+                }
+                None => StatusCode::NOT_FOUND.into_response(),
+            },
+            ("GET", VM) => match cloud.vm {
+                Some([provisioning, power]) => {
+                    assert!(parts.uri.query().unwrap().contains("$expand=instanceView"));
+                    let statuses = json!([{"code": "ProvisioningState/other"}, {"code": power}]);
+                    Json(json!({"properties": {
+                        "provisioningState": provisioning,
+                        "instanceView": {"statuses": statuses},
+                    }}))
+                    .into_response()
+                }
+                None => StatusCode::NOT_FOUND.into_response(),
+            },
+            ("GET", path) if path == format!("{VM}/instanceView") => Json(json!({"statuses": [
+                {"code": "ProvisioningState/creating"}, {"code": "PowerState/running"},
+            ]}))
+            .into_response(),
+            _ => StatusCode::ACCEPTED.into_response(),
+        }
+    }
+
+    async fn provider(cloud: Cloud) -> (AzureProvider, Shared) {
+        let cloud = Arc::new(Mutex::new(cloud));
+        let app = Router::new()
+            .fallback(answer)
+            .with_state(Arc::clone(&cloud));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = AzureProvider::new(AzureConfig {
+            credential: AzureCredential::ManagedIdentity {
+                client_id: "identity-a".to_owned(),
+            },
+            subscription_id: "sub".to_owned(),
+            resource_group: "group".to_owned(),
+            vm_name: "vm-a".to_owned(),
+            deployment: Some(AzureDeployment {
+                name: "dep-a".to_owned(),
+                request: json!({"properties": {"mode": "Incremental"}}),
+            }),
+        });
+        provider.arm_url = address.clone();
+        provider.identity_url = address;
+        (provider, cloud)
+    }
+
+    fn count(cloud: &Shared, call: &str) -> usize {
+        let cloud = cloud.lock().unwrap();
+        cloud.calls.iter().filter(|c| c.starts_with(call)).count()
+    }
+
+    #[tokio::test]
+    async fn without_a_deployment_the_vm_is_read_and_started_as_before() {
+        let (mut provider, cloud) = provider(Cloud::default()).await;
+        provider.config.deployment = None;
+        assert!(provider.can_restart());
+        assert_eq!(provider.get_status().await.unwrap(), VmState::Running);
+        provider.start_vm().await.unwrap();
+        provider.stop_vm().await.unwrap();
+        assert_eq!(count(&cloud, &format!("POST {VM}/start")), 1);
+        assert_eq!(count(&cloud, &format!("POST {VM}/deallocate")), 1);
+        assert_eq!(count(&cloud, "PUT "), 0);
+    }
+
+    #[tokio::test]
+    async fn a_finished_deployment_without_a_vm_is_off_and_used() {
+        for state in ["Succeeded", "Failed", "Canceled"] {
+            let (provider, cloud) = provider(Cloud {
+                deployment: Some(state),
+                ..Cloud::default()
+            })
+            .await;
+            assert_eq!(provider.get_status().await.unwrap(), VmState::Stopped);
+            assert!(matches!(
+                provider.start_vm().await,
+                Err(CloudError::ActivationUsed)
+            ));
+            assert_eq!(count(&cloud, "PUT "), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_submission_can_be_repeated_but_an_unclear_one_cannot() {
+        for (status, repeatable) in [
+            (400, true),
+            (403, true),
+            (429, true),
+            (408, false),
+            (409, false),
+            (500, false),
+            (504, false),
+        ] {
+            let (provider, cloud) = provider(Cloud {
+                put_reply: Some(status),
+                ..Cloud::default()
+            })
+            .await;
+            assert!(matches!(
+                provider.start_vm().await,
+                Err(CloudError::Api { status: got, .. }) if got == status
+            ));
+            let expected = if repeatable {
+                VmState::Stopped
+            } else {
+                VmState::Unknown
+            };
+            assert_eq!(provider.get_status().await.unwrap(), expected, "{status}");
+            cloud.lock().unwrap().put_reply = None;
+            assert_eq!(provider.start_vm().await.is_ok(), repeatable, "{status}");
+            assert_eq!(count(&cloud, "PUT "), 1 + usize::from(repeatable));
+        }
+    }
+
+    #[tokio::test]
+    async fn waking_submits_the_named_deployment_once_and_never_starts_the_vm() {
+        let (provider, cloud) = provider(Cloud::default()).await;
+        assert!(!provider.can_restart());
+        assert_eq!(provider.get_status().await.unwrap(), VmState::Stopped);
+        provider.start_vm().await.unwrap();
+        assert_eq!(provider.get_status().await.unwrap(), VmState::Starting);
+        assert!(matches!(
+            provider.start_vm().await,
+            Err(CloudError::ActivationUsed)
+        ));
+        assert_eq!(count(&cloud, "PUT "), 1);
+        assert_eq!(count(&cloud, "POST "), 0);
+        assert_eq!(count(&cloud, "GET /metadata"), 1);
+        assert_eq!(
+            cloud.lock().unwrap().body,
+            json!({"properties": {"mode": "Incremental"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_activation_used_before_a_restart_is_not_submitted_again() {
+        let (provider, cloud) = provider(Cloud {
+            deployment: Some("Succeeded"),
+            vm: Some(["Succeeded", "PowerState/deallocated"]),
+            ..Cloud::default()
+        })
+        .await;
+        assert_eq!(provider.get_status().await.unwrap(), VmState::Stopped);
+        assert!(matches!(
+            provider.start_vm().await,
+            Err(CloudError::ActivationUsed)
+        ));
+        assert_eq!(count(&cloud, "PUT ") + count(&cloud, "POST "), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_managed_identity_makes_no_azure_call() {
+        let (provider, cloud) = provider(Cloud {
+            identity_down: true,
+            ..Cloud::default()
+        })
+        .await;
+        assert!(matches!(
+            provider.start_vm().await,
+            Err(CloudError::Auth(_))
+        ));
+        assert!(matches!(
+            provider.get_status().await,
+            Err(CloudError::Auth(_))
+        ));
+        assert!(matches!(provider.stop_vm().await, Err(CloudError::Auth(_))));
+        let cloud = cloud.lock().unwrap();
+        assert_eq!(cloud.calls.len(), 3);
+        assert!(cloud
+            .calls
+            .iter()
+            .all(|call| call == "GET /metadata/identity/oauth2/token"));
+    }
+
+    #[tokio::test]
+    async fn a_vm_still_being_created_is_starting_and_is_not_deallocated() {
+        let (provider, cloud) = provider(Cloud {
+            deployment: Some("Running"),
+            vm: Some(["Creating", "PowerState/running"]),
+            ..Cloud::default()
+        })
+        .await;
+        assert_eq!(provider.get_status().await.unwrap(), VmState::Starting);
+        assert!(matches!(
+            provider.stop_vm().await,
+            Err(CloudError::StillCreating)
+        ));
+        assert_eq!(count(&cloud, "POST "), 0);
+        cloud.lock().unwrap().vm = Some(["Succeeded", "PowerState/running"]);
+        provider.stop_vm().await.unwrap();
+        assert_eq!(count(&cloud, &format!("POST {VM}/deallocate")), 1);
+    }
 
     #[test]
     fn allocated_stopped_state_is_not_deallocated() {
