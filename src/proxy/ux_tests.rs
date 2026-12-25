@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::State,
-    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Router,
@@ -292,6 +292,7 @@ fn base_state(vm: Arc<FakeVm>, target_url: &str, lifecycle: LifecycleState) -> A
         cold_start_timeout: Duration::from_secs(5),
         admin_token: None,
         proxy_token: None,
+        proxy_token_header: HeaderName::from_static("x-serverlessify-proxy-token"),
         http_client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()

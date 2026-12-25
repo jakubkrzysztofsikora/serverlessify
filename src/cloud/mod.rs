@@ -1,4 +1,5 @@
 pub mod azure;
+pub mod kaggle;
 pub mod scaleway;
 
 use async_trait::async_trait;

@@ -1,6 +1,6 @@
 # serverlessify
 
-Keep VM/GPU compute off until requests arrive. A small HTTP proxy wakes Azure or Scaleway VMs, waits for health checks, forwards traffic, then deallocates after a configurable idle window.
+Keep VM/GPU compute off until requests arrive. A small HTTP proxy wakes Azure or Scaleway VMs or a Kaggle kernel, waits for health checks, forwards traffic, then deallocates after a configurable idle window.
 
 The proxy stays online; the workload VM does not. This avoids always-on compute charges while keeping one stable HTTP endpoint. Disk and reserved-IP charges may remain.
 
@@ -61,7 +61,7 @@ The example uses plain HTTP, which exposes prompts and authorization headers. Ke
 
 - `--fallback-url` (env `SERVERLESSIFY_FALLBACK_URL`) is a comma-separated ordered chain of OpenAI-compatible base URLs used when the VM cannot be used: the provider reports `out_of_stock` on power-on, or the daily limit is reached. Each entry is tried left-to-right; transport failures and non-2xx responses advance to the next. `--fallback-model` replaces the request's `model` on every entry; `--fallback-bearer` is the only credential sent (the client's key and the VM bearer are never forwarded). The sender follows Modal 303/307/308 attempt redirects for up to 900 seconds per entry, then relays the ready response. Streaming clients first get a status note, then the fallback's stream. Fallback answers carry `x-serverlessify-fallback: 1` and `x-serverlessify-fallback-index` (0-based). Other failures (health timeout, API errors) are not rerouted.
 
-- `--proxy-token` protects proxied routes and `GET /_serverlessify/status`; `POST /_serverlessify/register` uses `--admin-token`.
+- `--proxy-token` protects proxied routes and `GET /_serverlessify/status`; `POST /_serverlessify/register` uses `--admin-token`. `--proxy-token-header` renames its header for clients that already send a shared secret; a custom header is also forwarded upstream.
 - `--fallback-keepalive-secs` (default `0`, disabled) pings `<entry>/health` every N seconds for each fallback that served a request within the last `--fallback-keepalive-idle-secs` (default `900`). A serverless upstream such as Modal scales to zero 60 s after its last request and cold boots past the edge timeout, so this keeps a used fallback warm and lets it turn off again once the idle window lapses. Keep-alive traffic bills the upstream's runtime.
 - Without a proxy token, the proxy binds only to loopback addresses. Requests also need a loopback or `localhost` `Host`, no `Origin`, and absent or `none` `Sec-Fetch-Site`.
 - `--upstream-bearer` replaces the client `Authorization` header.
@@ -104,6 +104,21 @@ serverlessify window revoke --file /var/lib/serverlessify/window.json --window w
 - `stopped_at` is written only after the deployment has ended and Azure then reports the VM as deallocated or gone.
 - A window name, deployment name and VM work once. Closed windows are kept next to the file as `<file>.<window>.closed`; do not delete them, because they block reused names. A new window opens only after every earlier window has `stopped_at`, or was closed without a start. A `pending` window that Azure does not know has no override, because its deployment can still arrive. Renaming the file does not help.
 - `GET /_serverlessify/status` returns the record as `window`.
+
+### Kaggle kernels
+
+`--provider kaggle` runs a Kaggle kernel as the backend. It requires `KAGGLE_API_TOKEN`, `KAGGLE_KERNEL_DIR` (a `kaggle kernels push` directory), `KAGGLE_STOP_URL`, and `KAGGLE_STOP_TOKEN`.
+
+- Each wake pushes the kernel from `KAGGLE_KERNEL_DIR`. Push it once by hand first: Kaggle reports no status for a kernel that does not exist.
+- The kernel must publish its service at `--target-url`, for example through a tunnel.
+- The kernel must end its session on `POST KAGGLE_STOP_URL` with a valid `x-serverlessify-token`. Kaggle's API does not expose the session id its cancel call needs.
+- Kaggle ends any session after `KAGGLE_SESSION_TIMEOUT_SECS` (default `7200`).
+
+## Container image
+
+```sh
+docker build -t serverlessify .
+```
 
 ## Build and test
 

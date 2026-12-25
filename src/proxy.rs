@@ -1,7 +1,7 @@
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{Request, State},
-    http::{header, request::Parts, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, request::Parts, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{any, get, post},
     Json, Router,
@@ -42,6 +42,7 @@ pub struct ProxyConfig {
     pub cold_start_timeout_secs: u64,
     pub admin_token: Option<String>,
     pub proxy_token: Option<String>,
+    pub proxy_token_header: HeaderName,
     pub upstream_bearer: Option<String>,
     pub status_interval_secs: u64,
     pub wake_on_completions_only: bool,
@@ -84,6 +85,7 @@ struct AppState {
     cold_start_timeout: Duration,
     admin_token: Option<String>,
     proxy_token: Option<String>,
+    proxy_token_header: HeaderName,
     http_client: reqwest::Client,
     health_client: reqwest::Client,
     in_flight: AtomicUsize,
@@ -807,6 +809,7 @@ pub async fn run_proxy(cfg: ProxyConfig) -> Result<(), Box<dyn std::error::Error
         cold_start_timeout: Duration::from_secs(cfg.cold_start_timeout_secs),
         admin_token: cfg.admin_token,
         proxy_token: cfg.proxy_token.filter(|token| !token.is_empty()),
+        proxy_token_header: cfg.proxy_token_header,
         http_client: upstream_client(cfg.strict_upstream, false, upstream_ca)?,
         health_client: upstream_client(cfg.strict_upstream, true, upstream_ca)?,
         in_flight: AtomicUsize::new(0),
@@ -1197,7 +1200,7 @@ fn proxy_access_failure(state: &AppState, headers: &HeaderMap) -> Option<StatusC
         None => (!tokenless_local_request_ok(headers)).then_some(StatusCode::FORBIDDEN),
         Some(expected) => {
             let actual = headers
-                .get("x-serverlessify-proxy-token")
+                .get(&state.proxy_token_header)
                 .and_then(|value| value.to_str().ok());
             (actual != Some(expected)).then_some(StatusCode::UNAUTHORIZED)
         }

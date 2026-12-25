@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use axum::{
     body::Body,
     extract::State,
-    http::{header, HeaderMap, Request, StatusCode},
+    http::{header, HeaderMap, HeaderName, Request, StatusCode},
     response::IntoResponse,
     routing::{any, get, post},
     Json, Router,
@@ -165,6 +165,7 @@ fn test_state_with_proxy_token(
         cold_start_timeout,
         admin_token: admin_token.map(str::to_owned),
         proxy_token: proxy_token.map(str::to_owned),
+        proxy_token_header: HeaderName::from_static("x-serverlessify-proxy-token"),
         http_client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -2120,6 +2121,7 @@ fn test_proxy_config(provider: Arc<TestProvider>, listen: std::net::SocketAddr) 
         cold_start_timeout_secs: 60,
         admin_token: None,
         proxy_token: None,
+        proxy_token_header: HeaderName::from_static("x-serverlessify-proxy-token"),
         upstream_bearer: None,
         status_interval_secs: 10,
         wake_on_completions_only: false,

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Kaggle:** `--provider kaggle` starts a Kaggle kernel on demand and ends its session when idle.
+- **Proxy token:** `--proxy-token-header` renames the header that carries the proxy token.
+- **Container image:** a `Dockerfile` builds a static image.
+
 ## 0.3.0
 
 - **Strict upstream:** `--forward-header` names further request headers that the VM may receive.

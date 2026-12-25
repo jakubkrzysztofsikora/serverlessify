@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 use crate::cloud::azure::{AzureConfig, AzureCredential, AzureDeployment, AzureProvider};
+use crate::cloud::kaggle::{KaggleConfig, KaggleProvider, KAGGLE_API_BASE};
 use crate::cloud::scaleway::{ScalewayConfig, ScalewayProvider};
 use crate::cloud::CloudProvider;
 use crate::window::Window;
@@ -21,7 +22,7 @@ use crate::window::Window;
 #[command(
     name = "serverlessify",
     version,
-    about = "Lightweight scale-to-zero wrapper & wake-proxy for Azure and Scaleway VMs"
+    about = "Lightweight scale-to-zero wrapper & wake-proxy for Azure and Scaleway VMs and Kaggle kernels"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,6 +33,7 @@ struct Cli {
 enum ProviderKind {
     Azure,
     Scaleway,
+    Kaggle,
 }
 
 #[derive(Subcommand, Debug)]
@@ -146,6 +148,14 @@ enum Commands {
         #[arg(long, env = "SERVERLESSIFY_PROXY_TOKEN", hide_env_values = true)]
         proxy_token: Option<String>,
 
+        /// Header that carries the proxy token; a custom header is also forwarded upstream
+        #[arg(
+            long,
+            default_value = "x-serverlessify-proxy-token",
+            env = "SERVERLESSIFY_PROXY_TOKEN_HEADER"
+        )]
+        proxy_token_header: http::HeaderName,
+
         /// Bearer token the proxy sends upstream in place of the client's Authorization header
         #[arg(long, env = "SERVERLESSIFY_UPSTREAM_BEARER", hide_env_values = true)]
         upstream_bearer: Option<String>,
@@ -249,6 +259,22 @@ enum Commands {
         scw_zone: Option<String>,
         #[arg(long, env = "SCW_SERVER_ID")]
         scw_server_id: Option<String>,
+
+        // --- Kaggle Settings ---
+        #[arg(long, env = "KAGGLE_API_TOKEN", hide_env_values = true)]
+        kaggle_api_token: Option<String>,
+        /// Directory with kernel-metadata.json and its code file
+        #[arg(long, env = "KAGGLE_KERNEL_DIR")]
+        kaggle_kernel_dir: Option<PathBuf>,
+        /// URL served by the kernel that ends its own session
+        #[arg(long, env = "KAGGLE_STOP_URL")]
+        kaggle_stop_url: Option<String>,
+        /// Sent to the stop URL as x-serverlessify-token
+        #[arg(long, env = "KAGGLE_STOP_TOKEN", hide_env_values = true)]
+        kaggle_stop_token: Option<String>,
+        /// Hard limit after which Kaggle ends a session on its own
+        #[arg(long, default_value_t = 7200, env = "KAGGLE_SESSION_TIMEOUT_SECS")]
+        kaggle_session_timeout_secs: u64,
     },
 }
 
@@ -403,6 +429,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cold_start_timeout_secs,
             admin_token,
             proxy_token,
+            proxy_token_header,
             upstream_bearer,
             status_interval_secs,
             wake_on_completions_only,
@@ -430,6 +457,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             scw_secret_key,
             scw_zone,
             scw_server_id,
+            kaggle_api_token,
+            kaggle_kernel_dir,
+            kaggle_stop_url,
+            kaggle_stop_token,
+            kaggle_session_timeout_secs,
         } => {
             let mut window = None;
             let cloud_provider: Arc<dyn CloudProvider> = match provider {
@@ -460,6 +492,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     Arc::new(ScalewayProvider::new(cfg))
                 }
+                ProviderKind::Kaggle => {
+                    let cfg = KaggleConfig {
+                        api_base: KAGGLE_API_BASE.to_owned(),
+                        api_token: kaggle_api_token.expect("KAGGLE_API_TOKEN is required"),
+                        kernel_dir: kaggle_kernel_dir.expect("KAGGLE_KERNEL_DIR is required"),
+                        stop_url: kaggle_stop_url.expect("KAGGLE_STOP_URL is required"),
+                        stop_token: kaggle_stop_token.expect("KAGGLE_STOP_TOKEN is required"),
+                        session_timeout_secs: kaggle_session_timeout_secs,
+                    };
+                    Arc::new(KaggleProvider::new(cfg)?)
+                }
             };
 
             proxy::run_proxy(proxy::ProxyConfig {
@@ -472,6 +515,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cold_start_timeout_secs,
                 admin_token,
                 proxy_token,
+                proxy_token_header,
                 upstream_bearer,
                 status_interval_secs,
                 wake_on_completions_only,
