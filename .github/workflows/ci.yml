@@ -8,15 +8,20 @@ on:
 permissions:
   contents: read
 
-env:
-  BRANCH: ${{ github.head_ref || github.ref_name }}
+defaults:
+  run:
+    shell: bash
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       # actions/checkout cannot fetch commits of a SHA-256 repository.
-      - run: git clone --depth 1 --branch "$BRANCH" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+      - &checkout
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - run: cargo test --locked
 
   image:
@@ -27,7 +32,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - run: git clone --depth 1 --branch "$BRANCH" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" .
+      - *checkout
       - name: Build and push the image
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}

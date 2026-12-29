@@ -2,13 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::fs::File;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 
 use crate::cloud::CloudError;
-use crate::durable::replace_file;
+use crate::durable::{replace_file, with_suffix};
 
 pub const GITHUB_API: &str = "https://api.github.com";
 pub const RUNPOD_API: &str = "https://api.runpod.io";
@@ -17,6 +19,9 @@ const DAY: u64 = 86_400;
 const GRACE_SECS: u64 = 600;
 /// A pod without a job this long after its creation will not get one.
 const IDLE_SECS: u64 = 900;
+/// Pause after GitHub or Runpod refuses requests.
+const REFUSED_SECS: u64 = 300;
+const PAGE: usize = 100;
 const START_RUNNER: &str =
     "jit=$RUNNER_JIT_CONFIG; unset RUNNER_JIT_CONFIG; exec ./run.sh --jitconfig \"$jit\"";
 
@@ -113,18 +118,27 @@ struct Pod {
     name: String,
     #[serde(default)]
     status: String,
-    #[serde(default)]
-    cost: f64,
+    cost: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct Runners {
+    runners: Vec<Run>,
 }
 
 pub struct GhaRunner {
     config: Config,
     client: reqwest::Client,
     usage: Vec<Usage>,
+    github_requests: Cell<u64>,
+    _lock: File,
 }
 
 impl GhaRunner {
     pub fn new(config: Config) -> Result<Self> {
+        let lock = File::create(with_suffix(&config.state_file, ".lock"))?;
+        lock.try_lock()
+            .map_err(|e| format!("another controller uses this state file: {e}"))?;
         let usage = match std::fs::read(&config.state_file) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -137,6 +151,8 @@ impl GhaRunner {
                 .user_agent("serverlessify")
                 .build()?,
             usage,
+            github_requests: Cell::new(0),
+            _lock: lock,
         })
     }
 
@@ -150,6 +166,7 @@ impl GhaRunner {
             "{}/repos/{}/actions/{path}",
             self.config.github_api, self.config.repo
         );
+        self.github_requests.set(self.github_requests.get() + 1);
         self.client
             .request(method, url)
             .bearer_auth(&self.config.github_token)
@@ -162,8 +179,16 @@ impl GhaRunner {
             .bearer_auth(&self.config.runpod_key)
     }
 
+    fn prefix(&self) -> String {
+        format!(
+            "gha-{}-{}-",
+            self.config.repo.replace('/', "-"),
+            self.config.label
+        )
+    }
+
     fn started(&self, pod: &Pod) -> Option<u64> {
-        let rest = pod.name.strip_prefix(&format!("gha-{}-", self.config.label))?;
+        let rest = pod.name.strip_prefix(&self.prefix())?;
         let (started, index) = rest.split_once('-')?;
         index.parse::<u32>().ok()?;
         started.parse().ok()
@@ -185,35 +210,68 @@ impl GhaRunner {
             .collect())
     }
 
-    /// Jobs with our label: how many wait, and the runner of each one that runs.
-    async fn jobs(&self) -> Result<(usize, Vec<Option<String>>)> {
+    /// Jobs for our runners: how many wait, and the runner name of each one that runs.
+    async fn jobs(&self) -> Result<(usize, HashSet<String>)> {
         let mut runs = HashSet::new();
         for status in ["queued", "in_progress"] {
-            let path = format!("runs?status={status}&per_page=100");
-            let page: Runs = send(self.github(reqwest::Method::GET, &path))
-                .await?
-                .json()
-                .await?;
-            runs.extend(page.workflow_runs.into_iter().map(|run| run.id));
+            for page in 1.. {
+                let path = format!("runs?status={status}&per_page={PAGE}&page={page}");
+                let found: Runs = send(self.github(reqwest::Method::GET, &path))
+                    .await?
+                    .json()
+                    .await?;
+                let last = found.workflow_runs.len() < PAGE;
+                runs.extend(found.workflow_runs.into_iter().map(|run| run.id));
+                if last {
+                    break;
+                }
+            }
         }
-        let (mut queued, mut running) = (0, Vec::new());
+        let (mut queued, mut running) = (0, HashSet::new());
         for run in runs {
-            let path = format!("runs/{run}/jobs?per_page=100");
-            let page: Jobs = send(self.github(reqwest::Method::GET, &path))
-                .await?
-                .json()
-                .await?;
-            for job in page.jobs {
-                if job.labels.contains(&self.config.label) {
+            for page in 1.. {
+                let path = format!("runs/{run}/jobs?per_page={PAGE}&page={page}");
+                let found: Jobs = send(self.github(reqwest::Method::GET, &path))
+                    .await?
+                    .json()
+                    .await?;
+                let last = found.jobs.len() < PAGE;
+                for job in found.jobs {
                     match job.status.as_str() {
-                        "queued" => queued += 1,
-                        "in_progress" => running.push(job.runner_name),
+                        // GitHub gives a job only to a runner that has all of its labels.
+                        "queued" if job.labels == [self.config.label.as_str()] => queued += 1,
+                        "in_progress" => running.extend(job.runner_name),
                         _ => {}
                     }
+                }
+                if last {
+                    break;
                 }
             }
         }
         Ok((queued, running))
+    }
+
+    /// Takes a waiting runner out of GitHub. GitHub refuses while the runner has a job.
+    async fn retire_runner(&self, name: &str) -> Result<()> {
+        let found: Runners = send(self.github(reqwest::Method::GET, &format!("runners?name={name}")))
+            .await?
+            .json()
+            .await?;
+        for runner in found.runners {
+            self.delete_runner(runner.id).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_runner(&self, id: u64) -> Result<()> {
+        gone(send(self.github(reqwest::Method::DELETE, &format!("runners/{id}"))).await)
+    }
+
+    fn hourly_usd(&self, pod: &Pod) -> f64 {
+        pod.cost
+            .filter(|cost| *cost > 0.0)
+            .unwrap_or(self.config.max_hourly_usd)
     }
 
     /// Today's spending so far plus the longest possible rest of every live pod.
@@ -230,39 +288,46 @@ impl GhaRunner {
     }
 
     async fn delete_pod(&self, id: &str) -> Result<()> {
-        match send(self.runpod(reqwest::Method::DELETE, &format!("/{id}"))).await {
-            Ok(_) | Err(CloudError::Api { status: 404, .. }) => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        gone(send(self.runpod(reqwest::Method::DELETE, &format!("/{id}"))).await)
     }
 
     pub async fn tick(&mut self, now: u64) -> Result<Tick> {
         let mut tick = Tick::default();
         let mut live: Vec<Pod> = Vec::new();
-        let (queued, running) = self.jobs().await?;
+        let jobs = self.jobs().await;
         for (pod, started) in self.own_pods().await? {
             let age = now.saturating_sub(started);
-            let overdue = age > self.config.max_job_secs + GRACE_SECS;
-            let idle = queued == 0
-                && age > IDLE_SECS
-                && !running.iter().flatten().any(|name| *name == pod.name);
-            if overdue || idle || pod.status == "EXITED" {
+            let mut done = age > self.config.max_job_secs + GRACE_SECS || pod.status == "EXITED";
+            if let Ok((_, running)) = &jobs {
+                if !done && age > IDLE_SECS && !running.contains(&pod.name) {
+                    match self.retire_runner(&pod.name).await {
+                        Ok(()) => done = true,
+                        Err(e) => info!(pod = %pod.id, error = %e, "pod kept; its runner may be busy"),
+                    }
+                }
+            }
+            if done {
                 match self.delete_pod(&pod.id).await {
                     Ok(()) => {
-                        info!(pod = %pod.id, overdue, idle, "deleted pod");
+                        info!(pod = %pod.id, age, "deleted pod");
                         tick.deleted.push(pod.id);
                         continue;
                     }
                     Err(e) => warn!(pod = %pod.id, error = %e, "pod not deleted; retrying"),
                 }
             }
-            if !self.usage.iter().any(|usage| usage.pod == pod.id) {
-                self.usage.push(Usage {
+            let hourly_usd = self.hourly_usd(&pod);
+            match self.usage.iter_mut().find(|usage| usage.pod == pod.id) {
+                Some(usage) => {
+                    usage.ended = None;
+                    usage.hourly_usd = hourly_usd;
+                }
+                None => self.usage.push(Usage {
                     pod: pod.id.clone(),
                     started,
                     ended: None,
-                    hourly_usd: pod.cost,
-                });
+                    hourly_usd,
+                }),
             }
             live.push(pod);
         }
@@ -276,7 +341,11 @@ impl GhaRunner {
             .retain(|usage| usage.ended.map_or(true, |ended| ended > midnight));
         self.save()?;
 
-        let waiting = live.len().saturating_sub(running.len());
+        let (queued, running) = jobs?;
+        let waiting = live
+            .iter()
+            .filter(|pod| !running.contains(&pod.name))
+            .count();
         let wanted = queued
             .saturating_sub(waiting)
             .min(self.config.max_pods.saturating_sub(live.len()));
@@ -294,7 +363,7 @@ impl GhaRunner {
     }
 
     async fn create(&mut self, now: u64, index: usize) -> Result<String> {
-        let name = format!("gha-{}-{now}-{index}", self.config.label);
+        let name = format!("{}{now}-{index}", self.prefix());
         let jit: Jit = send(
             self.github(reqwest::Method::POST, "runners/generate-jitconfig")
                 .json(&json!({
@@ -307,8 +376,7 @@ impl GhaRunner {
         .await?;
         let result = self.place(&name, &jit.encoded_jit_config, now).await;
         if result.is_err() {
-            let path = format!("runners/{}", jit.runner.id);
-            if let Err(e) = send(self.github(reqwest::Method::DELETE, &path)).await {
+            if let Err(e) = self.delete_runner(jit.runner.id).await {
                 warn!(runner = name, error = %e, "unused runner not removed from GitHub");
             }
         }
@@ -342,18 +410,20 @@ impl GhaRunner {
                 }
                 Err(e) => return Err(e.into()),
             };
+            let hourly_usd = self.hourly_usd(&pod);
             self.usage.push(Usage {
                 pod: pod.id.clone(),
                 started: now,
                 ended: None,
-                hourly_usd: pod.cost,
+                hourly_usd,
             });
             self.save()?;
-            if pod.cost > self.config.max_hourly_usd {
+            if hourly_usd > self.config.max_hourly_usd {
                 self.delete_pod(&pod.id).await?;
-                return Err(format!("pod costs {} USD per hour, above the limit", pod.cost).into());
+                last = Err(format!("pod costs {hourly_usd} USD per hour, above the limit").into());
+                continue;
             }
-            info!(pod = %pod.id, name, hourly_usd = pod.cost, "created pod");
+            info!(pod = %pod.id, name, hourly_usd, "created pod");
             return Ok(pod.id);
         }
         last
@@ -371,15 +441,28 @@ async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, Clo
     })
 }
 
+fn gone(result: Result<reqwest::Response, CloudError>) -> Result<()> {
+    match result {
+        Ok(_) | Err(CloudError::Api { status: 404, .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub async fn run(config: Config) -> Result<()> {
-    let poll = Duration::from_secs(config.poll_secs);
+    let poll_secs = config.poll_secs;
     let mut runner = GhaRunner::new(config)?;
     loop {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        // One request per second at most keeps us below GitHub's 5,000 per hour.
+        let mut pause = 0;
         if let Err(e) = runner.tick(now).await {
             error!(error = %e, "runner check failed; retrying");
+            if let Some(CloudError::Api { status: 403 | 429, .. }) = e.downcast_ref() {
+                pause = REFUSED_SECS;
+            }
         }
-        tokio::time::sleep(poll).await;
+        pause = pause.max(poll_secs).max(runner.github_requests.take());
+        tokio::time::sleep(Duration::from_secs(pause)).await;
     }
 }
 
@@ -402,7 +485,10 @@ mod tests {
         deleted: Vec<String>,
         runners_deleted: usize,
         no_capacity_for: Option<&'static str>,
-        cost: f64,
+        cost: Option<f64>,
+        dear: Option<&'static str>,
+        busy: bool,
+        github_down: bool,
     }
     type Shared = Arc<Mutex<Cloud>>;
 
@@ -410,7 +496,12 @@ mod tests {
         let app = Router::new()
             .route(
                 "/repos/o/r/actions/runs",
-                get(|| async { Json(json!({"workflow_runs": [{"id": 1}]})) }),
+                get(|State(c): State<Shared>| async move {
+                    if c.lock().unwrap().github_down {
+                        return Err(StatusCode::BAD_GATEWAY);
+                    }
+                    Ok(Json(json!({"workflow_runs": [{"id": 1}]})))
+                }),
             )
             .route(
                 "/repos/o/r/actions/runs/1/jobs",
@@ -428,9 +519,17 @@ mod tests {
                 }),
             )
             .route(
+                "/repos/o/r/actions/runners",
+                get(|| async { Json(json!({"runners": [{"id": 9}]})) }),
+            )
+            .route(
                 "/repos/o/r/actions/runners/9",
                 delete(|State(c): State<Shared>| async move {
-                    c.lock().unwrap().runners_deleted += 1;
+                    let mut c = c.lock().unwrap();
+                    if c.busy {
+                        return StatusCode::UNPROCESSABLE_ENTITY;
+                    }
+                    c.runners_deleted += 1;
                     StatusCode::NO_CONTENT
                 }),
             )
@@ -450,9 +549,11 @@ mod tests {
                         {
                             return (StatusCode::BAD_REQUEST, Json(json!({"detail": "none"})));
                         }
+                        let dear = c.dear.is_some() && body["gpu"]["id"].as_str() == c.dear;
                         let pod = json!({
                             "id": format!("pod{}", c.created.len()),
-                            "name": body["name"], "status": "PROVISIONING", "cost": c.cost
+                            "name": body["name"], "status": "PROVISIONING",
+                            "cost": if dear { Some(0.9) } else { c.cost }
                         });
                         c.created.push(body);
                         c.pods.push(pod.clone());
@@ -476,6 +577,17 @@ mod tests {
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://{address}")
+    }
+
+    fn pod(id: &str, age: u64) -> Value {
+        json!({
+            "id": id, "name": format!("gha-o-r-heavy-{}-0", NOW - age),
+            "status": "RUNNING", "cost": 0.32
+        })
+    }
+
+    fn running(pod: &Value) -> Value {
+        json!({"status": "in_progress", "labels": ["heavy"], "runner_name": pod["name"]})
     }
 
     fn job(status: &str, label: &str) -> Value {
@@ -512,7 +624,7 @@ mod tests {
     fn cloud(jobs: Vec<Value>) -> Shared {
         Arc::new(Mutex::new(Cloud {
             jobs,
-            cost: 0.32,
+            cost: Some(0.32),
             ..Cloud::default()
         }))
     }
@@ -540,9 +652,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_busy_pod_does_not_serve_the_next_queued_job() {
-        let cloud = cloud(vec![job("in_progress", "heavy"), job("queued", "heavy")]);
-        cloud.lock().unwrap().pods =
-            vec![json!({"id": "a", "name": format!("gha-heavy-{NOW}-0"), "status": "RUNNING"})];
+        let cloud = cloud(vec![running(&pod("a", 0)), job("queued", "heavy")]);
+        cloud.lock().unwrap().pods = vec![pod("a", 0)];
         let mut runner = runner(&cloud, "busy").await;
         assert_eq!(runner.tick(NOW).await.unwrap().created.len(), 1);
     }
@@ -557,12 +668,19 @@ mod tests {
     #[tokio::test]
     async fn overdue_and_finished_pods_go_but_foreign_pods_stay() {
         let cloud = cloud(vec![]);
+        let mut done = pod("done", 0);
+        done["status"] = "EXITED".into();
+        let mut other_repo = pod("other-repo", 9999);
+        other_repo["name"] = format!("gha-o-other-heavy-{}-0", NOW - 9999).into();
+        let mut other_label = pod("other-label", 9999);
+        other_label["name"] = format!("gha-o-r-heavy-gpu-{}-0", NOW - 9999).into();
         cloud.lock().unwrap().pods = vec![
-            json!({"id": "old", "name": format!("gha-heavy-{}-0", NOW - 4300), "status": "RUNNING"}),
-            json!({"id": "done", "name": format!("gha-heavy-{NOW}-0"), "status": "EXITED"}),
-            json!({"id": "fresh", "name": format!("gha-heavy-{NOW}-1"), "status": "RUNNING"}),
+            pod("old", 4300),
+            done,
+            pod("fresh", 0),
+            other_repo,
+            other_label,
             json!({"id": "someone", "name": "bielik-one-ratchet", "status": "EXITED"}),
-            json!({"id": "gpu", "name": format!("gha-heavy-gpu-{}-0", NOW - 9999), "status": "RUNNING"}),
         ];
         let mut runner = runner(&cloud, "sweep").await;
         assert_eq!(runner.tick(NOW).await.unwrap().deleted, ["old", "done"]);
@@ -570,14 +688,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_pod_whose_job_was_cancelled_does_not_wait_for_the_time_limit() {
-        let pod = |id: &str, age: u64| {
-            json!({"id": id, "name": format!("gha-heavy-{}-0", NOW - age), "status": "RUNNING"})
-        };
-        let mut busy = job("in_progress", "heavy");
-        busy["runner_name"] = pod("busy", 1200)["name"].clone();
-        let cloud = cloud(vec![busy]);
-        cloud.lock().unwrap().pods =
-            vec![pod("busy", 1200), pod("idle", 1000), pod("booting", 60)];
+        let cloud = cloud(vec![running(&pod("busy", 1200)), job("queued", "heavy")]);
+        cloud.lock().unwrap().pods = vec![pod("busy", 1200), pod("idle", 1000), pod("booting", 60)];
         let mut runner = runner(&cloud, "idle").await;
         assert_eq!(runner.tick(NOW).await.unwrap().deleted, ["idle"]);
     }
@@ -593,7 +705,9 @@ mod tests {
             hourly_usd: 0.3,
         }];
         first.save().unwrap();
-        let mut restarted = GhaRunner::new(first.config.clone()).unwrap();
+        let config = first.config.clone();
+        drop(first);
+        let mut restarted = GhaRunner::new(config).unwrap();
 
         assert_eq!(restarted.tick(NOW + 7300).await.unwrap(), Tick::default());
         assert_eq!(restarted.tick(NOW + DAY).await.unwrap().created.len(), 1);
@@ -623,9 +737,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pod_that_just_took_a_job_is_not_idle() {
+        let cloud = cloud(vec![]);
+        cloud.lock().unwrap().pods = vec![pod("taken", 1000)];
+        cloud.lock().unwrap().busy = true;
+        let mut runner = runner(&cloud, "taken").await;
+        assert_eq!(runner.tick(NOW).await.unwrap(), Tick::default());
+    }
+
+    #[tokio::test]
+    async fn overdue_pods_go_even_when_github_is_down() {
+        let cloud = cloud(vec![]);
+        cloud.lock().unwrap().pods = vec![pod("old", 4300), pod("unknown", 1000)];
+        cloud.lock().unwrap().github_down = true;
+        let mut runner = runner(&cloud, "down").await;
+        assert!(runner.tick(NOW).await.is_err());
+        assert_eq!(cloud.lock().unwrap().deleted, ["old"]);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_needs_more_labels_gets_no_pod() {
+        let mut gpu = job("queued", "heavy");
+        gpu["labels"] = json!(["heavy", "gpu"]);
+        let cloud = cloud(vec![gpu]);
+        let mut runner = runner(&cloud, "labels").await;
+        assert_eq!(runner.tick(NOW).await.unwrap(), Tick::default());
+    }
+
+    #[tokio::test]
+    async fn a_job_left_by_a_deleted_pod_does_not_double_the_next_one() {
+        let cloud = cloud(vec![running(&pod("gone", 4300)), job("queued", "heavy")]);
+        cloud.lock().unwrap().pods = vec![pod("booting", 30)];
+        let mut runner = runner(&cloud, "double").await;
+        assert_eq!(runner.tick(NOW).await.unwrap(), Tick::default());
+    }
+
+    #[tokio::test]
+    async fn a_pod_without_a_price_counts_at_the_highest_price() {
+        for (cost, test) in [(None, "unpriced"), (Some(0.0), "free")] {
+            let cloud = cloud(vec![job("queued", "heavy"); 2]);
+            cloud.lock().unwrap().cost = cost;
+            let mut runner = runner(&cloud, test).await;
+            assert_eq!(runner.tick(NOW).await.unwrap().created.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pod_missing_from_one_list_is_still_paid_for() {
+        let cloud = cloud(vec![running(&pod("a", 600))]);
+        let mut runner = runner(&cloud, "gap").await;
+        runner.usage = vec![Usage {
+            pod: "a".into(),
+            started: NOW - 600,
+            ended: None,
+            hourly_usd: 0.32,
+        }];
+        runner.tick(NOW).await.unwrap();
+        cloud.lock().unwrap().pods = vec![pod("a", 600)];
+        runner.tick(NOW + 30).await.unwrap();
+        assert_eq!(runner.usage[0].ended, None);
+    }
+
+    #[tokio::test]
+    async fn only_one_controller_may_use_a_state_file() {
+        let cloud = cloud(vec![]);
+        let runner = runner(&cloud, "lock").await;
+        assert!(GhaRunner::new(runner.config.clone()).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_next_compute_is_tried_when_the_first_is_too_dear() {
+        let cloud = cloud(vec![job("queued", "heavy")]);
+        cloud.lock().unwrap().dear = Some("NVIDIA L4");
+        let mut runner = runner(&cloud, "dear").await;
+        runner.config.compute = vec![
+            parse_compute("NVIDIA L4").unwrap(),
+            parse_compute("cpu3g:8").unwrap(),
+        ];
+        assert_eq!(runner.tick(NOW).await.unwrap().created, ["pod1"]);
+        assert_eq!(cloud.lock().unwrap().deleted, ["pod0"]);
+    }
+
+    #[tokio::test]
     async fn a_pod_above_the_price_limit_is_deleted_at_once() {
         let cloud = cloud(vec![job("queued", "heavy")]);
-        cloud.lock().unwrap().cost = 0.9;
+        cloud.lock().unwrap().cost = Some(0.9);
         let mut runner = runner(&cloud, "price").await;
         assert!(runner.tick(NOW).await.is_err());
         let c = cloud.lock().unwrap();

@@ -133,7 +133,7 @@ enum Commands {
         max_pods: usize,
 
         /// A pod older than this is stopped and deleted, even with a job on it
-        #[arg(long, default_value_t = 120)]
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         max_job_minutes: u64,
 
         /// Pods that cost more per hour are deleted at once
