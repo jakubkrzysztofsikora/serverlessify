@@ -2,15 +2,23 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{error, info, warn};
 
 use crate::cloud::CloudError;
+use crate::durable::replace_file;
 
 pub const GITHUB_API: &str = "https://api.github.com";
 pub const RUNPOD_API: &str = "https://api.runpod.io";
 const DAY: u64 = 86_400;
+/// The pod ends its own job at the limit; the controller deletes it this much later.
+const GRACE_SECS: u64 = 600;
+const START_RUNNER: &str =
+    "jit=$RUNNER_JIT_CONFIG; unset RUNNER_JIT_CONFIG; exec ./run.sh --jitconfig \"$jit\"";
+
+type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -70,6 +78,33 @@ struct Pagination {
 }
 
 #[derive(Deserialize)]
+struct Runs {
+    workflow_runs: Vec<Run>,
+}
+
+#[derive(Deserialize)]
+struct Run {
+    id: u64,
+}
+
+#[derive(Deserialize)]
+struct Jobs {
+    jobs: Vec<Job>,
+}
+
+#[derive(Deserialize)]
+struct Job {
+    status: String,
+    labels: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Jit {
+    runner: Run,
+    encoded_jit_config: String,
+}
+
+#[derive(Deserialize)]
 struct Pod {
     id: String,
     name: String,
@@ -86,7 +121,7 @@ pub struct GhaRunner {
 }
 
 impl GhaRunner {
-    pub fn new(config: Config) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(config: Config) -> Result<Self> {
         let usage = match std::fs::read(&config.state_file) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -102,16 +137,234 @@ impl GhaRunner {
         })
     }
 
-    fn save(&self) -> std::io::Result<()> {
-        todo!()
+    fn save(&self) -> Result<()> {
+        replace_file(&self.config.state_file, &serde_json::to_vec(&self.usage)?)?;
+        Ok(())
     }
 
-    pub async fn tick(&mut self, _now: u64) -> Result<Tick, CloudError> {
-        todo!()
+    fn github(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let url = format!(
+            "{}/repos/{}/actions/{path}",
+            self.config.github_api, self.config.repo
+        );
+        self.client
+            .request(method, url)
+            .bearer_auth(&self.config.github_token)
+            .header("X-GitHub-Api-Version", "2022-11-28")
+    }
+
+    fn runpod(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, format!("{}/v2/pods{path}", self.config.runpod_api))
+            .bearer_auth(&self.config.runpod_key)
+    }
+
+    fn started(&self, pod: &Pod) -> Option<u64> {
+        let rest = pod.name.strip_prefix(&format!("gha-{}-", self.config.label))?;
+        let (started, index) = rest.split_once('-')?;
+        index.parse::<u32>().ok()?;
+        started.parse().ok()
+    }
+
+    async fn own_pods(&self) -> Result<Vec<(Pod, u64)>> {
+        let list: Pods = send(self.runpod(reqwest::Method::GET, ""))
+            .await?
+            .json()
+            .await?;
+        if list.pagination.has_next_page {
+            return Err("more pods than one page; refusing to guess".into());
+        }
+        Ok(list
+            .pods
+            .into_iter()
+            .filter(|pod| pod.status != "TERMINATED")
+            .filter_map(|pod| self.started(&pod).map(|started| (pod, started)))
+            .collect())
+    }
+
+    /// Jobs with our label: how many wait, how many run.
+    async fn jobs(&self) -> Result<(usize, usize)> {
+        let mut runs = HashSet::new();
+        for status in ["queued", "in_progress"] {
+            let path = format!("runs?status={status}&per_page=100");
+            let page: Runs = send(self.github(reqwest::Method::GET, &path))
+                .await?
+                .json()
+                .await?;
+            runs.extend(page.workflow_runs.into_iter().map(|run| run.id));
+        }
+        let (mut queued, mut running) = (0, 0);
+        for run in runs {
+            let path = format!("runs/{run}/jobs?per_page=100");
+            let page: Jobs = send(self.github(reqwest::Method::GET, &path))
+                .await?
+                .json()
+                .await?;
+            for job in page.jobs {
+                if job.labels.contains(&self.config.label) {
+                    match job.status.as_str() {
+                        "queued" => queued += 1,
+                        "in_progress" => running += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok((queued, running))
+    }
+
+    /// Today's spending so far plus the longest possible rest of every live pod.
+    fn committed_usd(&self, now: u64) -> f64 {
+        let midnight = now - now % DAY;
+        let lifetime = self.config.max_job_secs + GRACE_SECS;
+        self.usage
+            .iter()
+            .map(|usage| {
+                let end = usage.ended.unwrap_or(now.max(usage.started + lifetime));
+                end.saturating_sub(usage.started.max(midnight)) as f64 / 3600.0 * usage.hourly_usd
+            })
+            .sum()
+    }
+
+    async fn delete_pod(&self, id: &str) -> Result<()> {
+        match send(self.runpod(reqwest::Method::DELETE, &format!("/{id}"))).await {
+            Ok(_) | Err(CloudError::Api { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub async fn tick(&mut self, now: u64) -> Result<Tick> {
+        let mut tick = Tick::default();
+        let mut live = Vec::new();
+        for (pod, started) in self.own_pods().await? {
+            let overdue = now.saturating_sub(started) > self.config.max_job_secs + GRACE_SECS;
+            if overdue || pod.status == "EXITED" {
+                match self.delete_pod(&pod.id).await {
+                    Ok(()) => {
+                        info!(pod = %pod.id, overdue, "deleted pod");
+                        tick.deleted.push(pod.id);
+                        continue;
+                    }
+                    Err(e) => warn!(pod = %pod.id, error = %e, "pod not deleted; retrying"),
+                }
+            }
+            if !self.usage.iter().any(|usage| usage.pod == pod.id) {
+                self.usage.push(Usage {
+                    pod: pod.id.clone(),
+                    started,
+                    ended: None,
+                    hourly_usd: pod.cost,
+                });
+            }
+            live.push(pod.id);
+        }
+        for usage in &mut self.usage {
+            if usage.ended.is_none() && !live.contains(&usage.pod) {
+                usage.ended = Some(now);
+            }
+        }
+        let midnight = now - now % DAY;
+        self.usage
+            .retain(|usage| usage.ended.map_or(true, |ended| ended > midnight));
+        self.save()?;
+
+        let (queued, running) = self.jobs().await?;
+        let waiting = live.len().saturating_sub(running);
+        let wanted = queued
+            .saturating_sub(waiting)
+            .min(self.config.max_pods.saturating_sub(live.len()));
+        let longest =
+            (self.config.max_job_secs + GRACE_SECS) as f64 / 3600.0 * self.config.max_hourly_usd;
+        for index in 0..wanted {
+            let committed = self.committed_usd(now);
+            if committed + longest > self.config.daily_limit_usd {
+                warn!(queued, committed, "daily limit reached; jobs wait");
+                break;
+            }
+            tick.created.push(self.create(now, index).await?);
+        }
+        Ok(tick)
+    }
+
+    async fn create(&mut self, now: u64, index: usize) -> Result<String> {
+        let name = format!("gha-{}-{now}-{index}", self.config.label);
+        let jit: Jit = send(
+            self.github(reqwest::Method::POST, "runners/generate-jitconfig")
+                .json(&json!({
+                    "name": name, "runner_group_id": 1,
+                    "labels": [self.config.label], "work_folder": "_work"
+                })),
+        )
+        .await?
+        .json()
+        .await?;
+        let result = self.place(&name, &jit.encoded_jit_config, now).await;
+        if result.is_err() {
+            let path = format!("runners/{}", jit.runner.id);
+            if let Err(e) = send(self.github(reqwest::Method::DELETE, &path)).await {
+                warn!(runner = name, error = %e, "unused runner not removed from GitHub");
+            }
+        }
+        result
+    }
+
+    async fn place(&mut self, name: &str, jit: &str, now: u64) -> Result<String> {
+        let mut last: Result<String> = Err("no compute configured".into());
+        for compute in &self.config.compute {
+            let mut body = json!({
+                "name": name,
+                "image": self.config.image,
+                "cloud": "SECURE",
+                "disk": self.config.disk_gb,
+                "env": {"RUNNER_JIT_CONFIG": jit},
+                "entrypoint": [
+                    "timeout", "--signal=INT", "--kill-after=60",
+                    self.config.max_job_secs.to_string(), "bash", "-c", START_RUNNER
+                ],
+                "restarts": {"policy": "NEVER", "terminateOnExit": true},
+            });
+            for (key, value) in compute.as_object().into_iter().flatten() {
+                body[key] = value.clone();
+            }
+            let pod: Pod = match send(self.runpod(reqwest::Method::POST, "").json(&body)).await {
+                Ok(response) => response.json().await?,
+                Err(e @ CloudError::Api { status: 400 | 403, .. }) => {
+                    warn!(%compute, error = %e, "compute not available");
+                    last = Err(e.into());
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            self.usage.push(Usage {
+                pod: pod.id.clone(),
+                started: now,
+                ended: None,
+                hourly_usd: pod.cost,
+            });
+            self.save()?;
+            if pod.cost > self.config.max_hourly_usd {
+                self.delete_pod(&pod.id).await?;
+                return Err(format!("pod costs {} USD per hour, above the limit", pod.cost).into());
+            }
+            info!(pod = %pod.id, name, hourly_usd = pod.cost, "created pod");
+            return Ok(pod.id);
+        }
+        last
     }
 }
 
-pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response, CloudError> {
+    let response = request.send().await?;
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    Err(CloudError::Api {
+        status: response.status().as_u16(),
+        body: response.text().await.unwrap_or_default(),
+    })
+}
+
+pub async fn run(config: Config) -> Result<()> {
     let poll = Duration::from_secs(config.poll_secs);
     let mut runner = GhaRunner::new(config)?;
     loop {
@@ -306,6 +559,20 @@ mod tests {
         ];
         let mut runner = runner(&cloud, "sweep").await;
         assert_eq!(runner.tick(NOW).await.unwrap().deleted, ["old", "done"]);
+    }
+
+    #[tokio::test]
+    async fn a_pod_whose_job_was_cancelled_does_not_wait_for_the_time_limit() {
+        let pod = |id: &str, age: u64| {
+            json!({"id": id, "name": format!("gha-heavy-{}-0", NOW - age), "status": "RUNNING"})
+        };
+        let mut busy = job("in_progress", "heavy");
+        busy["runner_name"] = pod("busy", 1200)["name"].clone();
+        let cloud = cloud(vec![busy]);
+        cloud.lock().unwrap().pods =
+            vec![pod("busy", 1200), pod("idle", 1000), pod("booting", 60)];
+        let mut runner = runner(&cloud, "idle").await;
+        assert_eq!(runner.tick(NOW).await.unwrap().deleted, ["idle"]);
     }
 
     #[tokio::test]
