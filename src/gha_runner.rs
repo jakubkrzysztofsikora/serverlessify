@@ -15,6 +15,8 @@ pub const RUNPOD_API: &str = "https://api.runpod.io";
 const DAY: u64 = 86_400;
 /// The pod ends its own job at the limit; the controller deletes it this much later.
 const GRACE_SECS: u64 = 600;
+/// A pod without a job this long after its creation will not get one.
+const IDLE_SECS: u64 = 900;
 const START_RUNNER: &str =
     "jit=$RUNNER_JIT_CONFIG; unset RUNNER_JIT_CONFIG; exec ./run.sh --jitconfig \"$jit\"";
 
@@ -96,6 +98,7 @@ struct Jobs {
 struct Job {
     status: String,
     labels: Vec<String>,
+    runner_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -182,8 +185,8 @@ impl GhaRunner {
             .collect())
     }
 
-    /// Jobs with our label: how many wait, how many run.
-    async fn jobs(&self) -> Result<(usize, usize)> {
+    /// Jobs with our label: how many wait, and the runner of each one that runs.
+    async fn jobs(&self) -> Result<(usize, Vec<Option<String>>)> {
         let mut runs = HashSet::new();
         for status in ["queued", "in_progress"] {
             let path = format!("runs?status={status}&per_page=100");
@@ -193,7 +196,7 @@ impl GhaRunner {
                 .await?;
             runs.extend(page.workflow_runs.into_iter().map(|run| run.id));
         }
-        let (mut queued, mut running) = (0, 0);
+        let (mut queued, mut running) = (0, Vec::new());
         for run in runs {
             let path = format!("runs/{run}/jobs?per_page=100");
             let page: Jobs = send(self.github(reqwest::Method::GET, &path))
@@ -204,7 +207,7 @@ impl GhaRunner {
                 if job.labels.contains(&self.config.label) {
                     match job.status.as_str() {
                         "queued" => queued += 1,
-                        "in_progress" => running += 1,
+                        "in_progress" => running.push(job.runner_name),
                         _ => {}
                     }
                 }
@@ -235,13 +238,18 @@ impl GhaRunner {
 
     pub async fn tick(&mut self, now: u64) -> Result<Tick> {
         let mut tick = Tick::default();
-        let mut live = Vec::new();
+        let mut live: Vec<Pod> = Vec::new();
+        let (queued, running) = self.jobs().await?;
         for (pod, started) in self.own_pods().await? {
-            let overdue = now.saturating_sub(started) > self.config.max_job_secs + GRACE_SECS;
-            if overdue || pod.status == "EXITED" {
+            let age = now.saturating_sub(started);
+            let overdue = age > self.config.max_job_secs + GRACE_SECS;
+            let idle = queued == 0
+                && age > IDLE_SECS
+                && !running.iter().flatten().any(|name| *name == pod.name);
+            if overdue || idle || pod.status == "EXITED" {
                 match self.delete_pod(&pod.id).await {
                     Ok(()) => {
-                        info!(pod = %pod.id, overdue, "deleted pod");
+                        info!(pod = %pod.id, overdue, idle, "deleted pod");
                         tick.deleted.push(pod.id);
                         continue;
                     }
@@ -256,10 +264,10 @@ impl GhaRunner {
                     hourly_usd: pod.cost,
                 });
             }
-            live.push(pod.id);
+            live.push(pod);
         }
         for usage in &mut self.usage {
-            if usage.ended.is_none() && !live.contains(&usage.pod) {
+            if usage.ended.is_none() && !live.iter().any(|pod| pod.id == usage.pod) {
                 usage.ended = Some(now);
             }
         }
@@ -268,8 +276,7 @@ impl GhaRunner {
             .retain(|usage| usage.ended.map_or(true, |ended| ended > midnight));
         self.save()?;
 
-        let (queued, running) = self.jobs().await?;
-        let waiting = live.len().saturating_sub(running);
+        let waiting = live.len().saturating_sub(running.len());
         let wanted = queued
             .saturating_sub(waiting)
             .min(self.config.max_pods.saturating_sub(live.len()));
