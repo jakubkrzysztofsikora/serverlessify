@@ -150,6 +150,10 @@ enum Commands {
 
         #[arg(long, default_value_t = 30)]
         poll_secs: u64,
+
+        /// Address that gets a POST of {"text": "..."} when waiting jobs get no pod for 15 minutes
+        #[arg(long, env = "SERVERLESSIFY_GHA_ALERT_URL", hide_env_values = true)]
+        alert_url: Option<String>,
     },
 
     /// Run the always-on scale-to-zero wake proxy
@@ -484,6 +488,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             daily_limit_usd,
             state_file,
             poll_secs,
+            alert_url,
         } => {
             gha_runner::run(gha_runner::Config {
                 github_api: gha_runner::GITHUB_API.to_owned(),
@@ -501,6 +506,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 daily_limit_usd,
                 state_file,
                 poll_secs,
+                alert_url,
             })
             .await?;
         }
