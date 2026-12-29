@@ -21,6 +21,8 @@ const GRACE_SECS: u64 = 600;
 const IDLE_SECS: u64 = 900;
 /// Pause after GitHub or Runpod refuses requests.
 const REFUSED_SECS: u64 = 300;
+/// Someone is told when waiting jobs get no pod for this long.
+const ALERT_SECS: u64 = 900;
 const PAGE: usize = 100;
 const START_RUNNER: &str =
     "jit=$RUNNER_JIT_CONFIG; unset RUNNER_JIT_CONFIG; exec ./run.sh --jitconfig \"$jit\"";
@@ -45,6 +47,8 @@ pub struct Config {
     pub daily_limit_usd: f64,
     pub state_file: PathBuf,
     pub poll_secs: u64,
+    /// Receives `{"text": "..."}` when waiting jobs get no pod. May hold a secret.
+    pub alert_url: Option<String>,
 }
 
 /// `cpu3g:8` or a GPU name such as `NVIDIA L4`.
@@ -62,6 +66,8 @@ pub fn parse_compute(value: &str) -> Result<Value, String> {
 pub struct Tick {
     pub created: Vec<String>,
     pub deleted: Vec<String>,
+    /// Why jobs wait although no pod runs.
+    pub blocked: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -131,6 +137,8 @@ pub struct GhaRunner {
     client: reqwest::Client,
     usage: Vec<Usage>,
     github_requests: Cell<u64>,
+    stuck_since: Option<u64>,
+    alerted: bool,
     _lock: File,
 }
 
@@ -152,6 +160,8 @@ impl GhaRunner {
                 .build()?,
             usage,
             github_requests: Cell::new(0),
+            stuck_since: None,
+            alerted: false,
             _lock: lock,
         })
     }
@@ -355,11 +365,41 @@ impl GhaRunner {
             let committed = self.committed_usd(now);
             if committed + longest > self.config.daily_limit_usd {
                 warn!(queued, committed, "daily limit reached; jobs wait");
+                if live.is_empty() && tick.created.is_empty() {
+                    tick.blocked = Some("the daily spending limit is reached");
+                }
                 break;
             }
             tick.created.push(self.create(now, index).await?);
         }
         Ok(tick)
+    }
+
+    /// Sends one message per blockage, once it has lasted long enough.
+    async fn alert(&mut self, now: u64, problem: Option<String>) {
+        let Some(problem) = problem else {
+            self.stuck_since = None;
+            self.alerted = false;
+            return;
+        };
+        let since = *self.stuck_since.get_or_insert(now);
+        let Some(url) = &self.config.alert_url else {
+            return;
+        };
+        if self.alerted || now.saturating_sub(since) < ALERT_SECS {
+            return;
+        }
+        let text = format!(
+            "{}: new jobs for `{}` have been stuck for {} minutes: {problem}",
+            self.config.repo,
+            self.config.label,
+            (now - since) / 60
+        );
+        let sent = self.client.post(url).json(&json!({"text": text})).send();
+        match sent.await.and_then(|r| r.error_for_status()) {
+            Ok(_) => self.alerted = true,
+            Err(e) => warn!(error = %e.without_url(), "alert not sent; retrying"),
+        }
     }
 
     async fn create(&mut self, now: u64, index: usize) -> Result<String> {
@@ -455,12 +495,17 @@ pub async fn run(config: Config) -> Result<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         // One request per second at most keeps us below GitHub's 5,000 per hour.
         let mut pause = 0;
-        if let Err(e) = runner.tick(now).await {
-            error!(error = %e, "runner check failed; retrying");
-            if let Some(CloudError::Api { status: 403 | 429, .. }) = e.downcast_ref() {
-                pause = REFUSED_SECS;
+        let problem = match runner.tick(now).await {
+            Ok(tick) => tick.blocked.map(str::to_owned),
+            Err(e) => {
+                error!(error = %e, "runner check failed; retrying");
+                if let Some(CloudError::Api { status: 403 | 429, .. }) = e.downcast_ref() {
+                    pause = REFUSED_SECS;
+                }
+                Some(e.to_string().chars().take(300).collect())
             }
-        }
+        };
+        runner.alert(now, problem).await;
         pause = pause.max(poll_secs).max(runner.github_requests.take());
         tokio::time::sleep(Duration::from_secs(pause)).await;
     }
@@ -489,6 +534,9 @@ mod tests {
         dear: Option<&'static str>,
         busy: bool,
         github_down: bool,
+        reply_lost: bool,
+        alerts: Vec<String>,
+        alerts_refused: bool,
     }
     type Shared = Arc<Mutex<Cloud>>;
 
@@ -557,7 +605,23 @@ mod tests {
                         });
                         c.created.push(body);
                         c.pods.push(pod.clone());
+                        if c.reply_lost {
+                            return (StatusCode::GATEWAY_TIMEOUT, Json(json!({})));
+                        }
                         (StatusCode::CREATED, Json(pod))
+                    },
+                ),
+            )
+            .route(
+                "/alert",
+                post(
+                    |State(c): State<Shared>, Json(body): Json<Value>| async move {
+                        let mut c = c.lock().unwrap();
+                        if c.alerts_refused {
+                            return StatusCode::BAD_GATEWAY;
+                        }
+                        c.alerts.push(body["text"].as_str().unwrap().to_owned());
+                        StatusCode::OK
                     },
                 ),
             )
@@ -603,6 +667,7 @@ mod tests {
         let _ = std::fs::remove_file(&state_file);
         GhaRunner::new(Config {
             github_api: base.clone(),
+            alert_url: Some(format!("{base}/alert")),
             github_token: "t".into(),
             repo: "o/r".into(),
             label: "heavy".into(),
@@ -709,8 +774,11 @@ mod tests {
         drop(first);
         let mut restarted = GhaRunner::new(config).unwrap();
 
-        assert_eq!(restarted.tick(NOW + 7300).await.unwrap(), Tick::default());
-        assert_eq!(restarted.tick(NOW + DAY).await.unwrap().created.len(), 1);
+        let tick = restarted.tick(NOW + 7300).await.unwrap();
+        assert!(tick.created.is_empty());
+        assert!(tick.blocked.unwrap().contains("daily"));
+        let tick = restarted.tick(NOW + DAY).await.unwrap();
+        assert_eq!((tick.created.len(), tick.blocked), (1, None));
     }
 
     #[tokio::test]
@@ -796,6 +864,56 @@ mod tests {
         cloud.lock().unwrap().pods = vec![pod("a", 600)];
         runner.tick(NOW + 30).await.unwrap();
         assert_eq!(runner.usage[0].ended, None);
+    }
+
+    #[tokio::test]
+    async fn a_limit_reached_behind_a_running_pod_is_not_a_blockage() {
+        let cloud = cloud(vec![running(&pod("a", 0)), job("queued", "heavy")]);
+        cloud.lock().unwrap().pods = vec![pod("a", 0)];
+        let mut runner = runner(&cloud, "behind").await;
+        runner.config.daily_limit_usd = 0.4;
+        assert_eq!(runner.tick(NOW).await.unwrap(), Tick::default());
+    }
+
+    #[tokio::test]
+    async fn one_alert_is_sent_per_lasting_blockage() {
+        let cloud = cloud(vec![]);
+        let mut runner = runner(&cloud, "alert").await;
+        let stuck = || Some("no money".to_owned());
+
+        runner.alert(NOW, stuck()).await;
+        runner.alert(NOW + ALERT_SECS - 1, stuck()).await;
+        assert!(cloud.lock().unwrap().alerts.is_empty());
+
+        cloud.lock().unwrap().alerts_refused = true;
+        runner.alert(NOW + ALERT_SECS, stuck()).await;
+        cloud.lock().unwrap().alerts_refused = false;
+        for later in [30, 60] {
+            runner.alert(NOW + ALERT_SECS + later, stuck()).await;
+        }
+        let sent = cloud.lock().unwrap().alerts.clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("no money") && sent[0].contains("15 minutes"));
+
+        runner.alert(NOW + 2000, None).await;
+        runner.alert(NOW + 2030, stuck()).await;
+        runner.alert(NOW + 2030 + ALERT_SECS, stuck()).await;
+        assert_eq!(cloud.lock().unwrap().alerts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_pod_whose_creation_reply_was_lost_is_found_and_paid_for() {
+        let cloud = cloud(vec![job("queued", "heavy")]);
+        cloud.lock().unwrap().reply_lost = true;
+        let mut runner = runner(&cloud, "lost").await;
+        assert!(runner.tick(NOW).await.is_err());
+        assert_eq!(cloud.lock().unwrap().runners_deleted, 1);
+
+        cloud.lock().unwrap().reply_lost = false;
+        assert!(runner.tick(NOW + 30).await.unwrap().created.is_empty());
+        assert_eq!(runner.usage[0].pod, "pod0");
+        let tick = runner.tick(NOW + IDLE_SECS + 1).await.unwrap();
+        assert_eq!(tick.deleted, ["pod0"]);
     }
 
     #[tokio::test]

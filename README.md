@@ -99,6 +99,8 @@ serverlessify gha-runner \
 
 - No pod starts if its longest possible run could pass `--daily-limit-usd` for the UTC day. Jobs wait in the GitHub queue instead.
 
+- Set `SERVERLESSIFY_GHA_ALERT_URL` to hear about stuck jobs. When jobs wait for 15 minutes and no pod runs, or the checks keep failing that long, the controller sends one POST with `{"text": "..."}`. This fits Slack webhooks and `https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>`.
+
 - `runs-on` must be exactly the one label. A job that asks for more labels gets no pod.
 
 - The controller touches only pods named `gha-<owner>-<name>-<label>-<time>-<number>`. Run one controller per repository and label, and keep its state file on persistent storage; a second one on the same file refuses to start.
