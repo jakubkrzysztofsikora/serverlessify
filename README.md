@@ -73,6 +73,38 @@ The example uses plain HTTP, which exposes prompts and authorization headers. Ke
 
 Scaleway's guest state `stopped in place` still incurs compute charges. The proxy uses API `poweroff` to release compute; storage and reserved IP charges may remain.
 
+## GitHub Actions jobs on Runpod
+
+`serverlessify gha-runner` gives each queued job with a chosen `runs-on` label its own Runpod pod. The pod runs one job and is deleted.
+
+```sh
+export GITHUB_TOKEN='...' RUNPOD_API_KEY='...'
+
+serverlessify gha-runner \
+  --repo owner/name \
+  --label heavy \
+  --image ghcr.io/actions/actions-runner:2.339.1 \
+  --compute cpu3g:8 \
+  --max-job-minutes 120 \
+  --max-hourly-usd 0.40 \
+  --daily-limit-usd 5 \
+  --state-file /state/usage.json
+```
+
+- `--compute` takes a CPU flavor with a vCPU count or a GPU name. Repeat it to add fallbacks for when Runpod has no capacity.
+
+- Pods run in the secure cloud only. The GitHub and Runpod tokens never reach a pod; it gets a runner registration that works once.
+
+- The job ends at `--max-job-minutes`, inside the pod, even when the controller is down. The pod then deletes itself. The controller also deletes pods that are finished, overdue, or without a job for 15 minutes.
+
+- No pod starts if its longest possible run could pass `--daily-limit-usd` for the UTC day. Jobs wait in the GitHub queue instead.
+
+- `runs-on` must be exactly the one label. A job that asks for more labels gets no pod.
+
+- The controller touches only pods named `gha-<owner>-<name>-<label>-<time>-<number>`. Run one controller per repository and label, and keep its state file on persistent storage; a second one on the same file refuses to start.
+
+- Runpod pods cannot run Docker, so jobs that build images or start containers need another runner.
+
 ## Provider access
 
 Scaleway requires `SCW_SECRET_KEY`, `SCW_ZONE`, and `SCW_SERVER_ID`. Azure requires `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, and `AZURE_VM_NAME`.

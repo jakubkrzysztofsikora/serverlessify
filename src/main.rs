@@ -1,6 +1,7 @@
 mod budget;
 mod cloud;
 mod durable;
+mod gha_runner;
 mod proxy;
 mod tls;
 mod window;
@@ -97,6 +98,58 @@ enum Commands {
         /// The command and arguments to run (after `--`)
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
+    },
+
+    /// Run each queued GitHub Actions job with a given label on its own Runpod pod
+    GhaRunner {
+        /// Repository whose jobs are served, as owner/name
+        #[arg(long, env = "SERVERLESSIFY_GHA_REPO")]
+        repo: String,
+
+        /// The runs-on label that selects jobs
+        #[arg(long, env = "SERVERLESSIFY_GHA_LABEL")]
+        label: String,
+
+        /// Token that may read Actions and register runners in the repository
+        #[arg(long, env = "GITHUB_TOKEN", hide_env_values = true)]
+        github_token: String,
+
+        #[arg(long, env = "RUNPOD_API_KEY", hide_env_values = true)]
+        runpod_api_key: String,
+
+        /// Image with the GitHub Actions runner in its working directory
+        #[arg(long, env = "SERVERLESSIFY_GHA_IMAGE")]
+        image: String,
+
+        /// CPU flavor with vCPU count (cpu3g:8) or a GPU name (NVIDIA L4); repeat to add fallbacks
+        #[arg(long, required = true, value_parser = gha_runner::parse_compute)]
+        compute: Vec<serde_json::Value>,
+
+        /// Container disk in GB, erased with the pod
+        #[arg(long, default_value_t = 60)]
+        disk_gb: u32,
+
+        #[arg(long, default_value_t = 1)]
+        max_pods: usize,
+
+        /// A pod older than this is stopped and deleted, even with a job on it
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+        max_job_minutes: u64,
+
+        /// Pods that cost more per hour are deleted at once
+        #[arg(long)]
+        max_hourly_usd: f64,
+
+        /// No pod starts if its longest possible run could pass this sum for the UTC day
+        #[arg(long)]
+        daily_limit_usd: f64,
+
+        /// File that keeps the day's spending across restarts
+        #[arg(long, env = "SERVERLESSIFY_GHA_STATE_FILE")]
+        state_file: PathBuf,
+
+        #[arg(long, default_value_t = 30)]
+        poll_secs: u64,
     },
 
     /// Run the always-on scale-to-zero wake proxy
@@ -414,6 +467,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 admin_token,
                 restart_delay_secs,
                 cmd,
+            })
+            .await?;
+        }
+        Commands::GhaRunner {
+            repo,
+            label,
+            github_token,
+            runpod_api_key,
+            image,
+            compute,
+            disk_gb,
+            max_pods,
+            max_job_minutes,
+            max_hourly_usd,
+            daily_limit_usd,
+            state_file,
+            poll_secs,
+        } => {
+            gha_runner::run(gha_runner::Config {
+                github_api: gha_runner::GITHUB_API.to_owned(),
+                github_token,
+                repo,
+                label,
+                runpod_api: gha_runner::RUNPOD_API.to_owned(),
+                runpod_key: runpod_api_key,
+                image,
+                compute,
+                disk_gb,
+                max_pods,
+                max_job_secs: max_job_minutes * 60,
+                max_hourly_usd,
+                daily_limit_usd,
+                state_file,
+                poll_secs,
             })
             .await?;
         }
