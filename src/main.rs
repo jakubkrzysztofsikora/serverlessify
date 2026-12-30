@@ -125,6 +125,10 @@ enum Commands {
         #[arg(long, required = true, value_parser = gha_runner::parse_compute)]
         compute: Vec<serde_json::Value>,
 
+        /// Runpod data center a pod may start in (EU-RO-1); repeat to allow more, omit for any
+        #[arg(long = "data-center")]
+        data_centers: Vec<String>,
+
         /// Container disk in GB, erased with the pod
         #[arg(long, default_value_t = 60)]
         disk_gb: u32,
@@ -481,6 +485,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             runpod_api_key,
             image,
             compute,
+            data_centers,
             disk_gb,
             max_pods,
             max_job_minutes,
@@ -499,6 +504,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 runpod_key: runpod_api_key,
                 image,
                 compute,
+                data_centers,
                 disk_gb,
                 max_pods,
                 max_job_secs: max_job_minutes * 60,

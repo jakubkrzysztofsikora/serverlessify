@@ -40,6 +40,8 @@ pub struct Config {
     pub image: String,
     /// Compute requests tried in order until Runpod can place one.
     pub compute: Vec<Value>,
+    /// Runpod data centers a pod may start in; empty means any.
+    pub data_centers: Vec<String>,
     pub disk_gb: u32,
     pub max_pods: usize,
     pub max_job_secs: u64,
@@ -438,6 +440,9 @@ impl GhaRunner {
                 ],
                 "restarts": {"policy": "NEVER", "terminateOnExit": true},
             });
+            if !self.config.data_centers.is_empty() {
+                body["dataCenterIds"] = json!(self.config.data_centers);
+            }
             for (key, value) in compute.as_object().into_iter().flatten() {
                 body[key] = value.clone();
             }
@@ -675,6 +680,7 @@ mod tests {
             runpod_key: "k".into(),
             image: "runner:1".into(),
             compute: vec![parse_compute("cpu3g:8").unwrap()],
+            data_centers: Vec::new(),
             disk_gb: 40,
             max_pods: 2,
             max_job_secs: 3600,
@@ -713,6 +719,16 @@ mod tests {
         assert_eq!(body["env"]["RUNNER_JIT_CONFIG"], "one-time");
         assert!(body["entrypoint"].to_string().contains("timeout"));
         assert!(!body.to_string().contains("\"t\"") && !body.to_string().contains("\"k\""));
+    }
+
+    #[tokio::test]
+    async fn pods_start_only_in_the_chosen_data_centers() {
+        let cloud = cloud(vec![job("queued", "heavy")]);
+        let mut runner = runner(&cloud, "region").await;
+        runner.config.data_centers = vec!["EU-RO-1".into(), "EU-CZ-1".into()];
+        runner.tick(NOW).await.unwrap();
+        let c = cloud.lock().unwrap();
+        assert_eq!(c.created[0]["dataCenterIds"], json!(["EU-RO-1", "EU-CZ-1"]));
     }
 
     #[tokio::test]
