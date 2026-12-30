@@ -93,6 +93,8 @@ serverlessify gha-runner \
 
 - `--compute` takes a CPU flavor with a vCPU count or a GPU name. Repeat it to add fallbacks for when Runpod has no capacity.
 
+- `--data-center` limits where pods start, for example `EU-RO-1`. Repeat it to allow more. Without it Runpod may pick another continent, which makes large transfers slow.
+
 - Pods run in the secure cloud only. The GitHub and Runpod tokens never reach a pod; it gets a runner registration that works once.
 
 - The job ends at `--max-job-minutes`, inside the pod, even when the controller is down. The pod then deletes itself. The controller also deletes pods that are finished, overdue, or without a job for 15 minutes.
